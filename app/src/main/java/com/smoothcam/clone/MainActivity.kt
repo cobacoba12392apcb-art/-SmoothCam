@@ -11,6 +11,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
@@ -48,7 +49,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnShutter.setOnClickListener {
             if (isRecordingVideo) stopRecording() else if (isLivePhoto) takeLivePhoto() else takePhoto()
         }
-        
+
         binding.modeCine.setOnClickListener { isLivePhoto = true; isRecordingVideo = false; Toast.makeText(this, "Mode Live Photo", Toast.LENGTH_SHORT).show() }
         binding.modeVideo.setOnClickListener { isRecordingVideo = true; isLivePhoto = false; Toast.makeText(this, "Mode Video", Toast.LENGTH_SHORT).show() }
         binding.modePhoto.setOnClickListener { isRecordingVideo = false; isLivePhoto = false; Toast.makeText(this, "Mode Photo", Toast.LENGTH_SHORT).show() }
@@ -65,7 +66,7 @@ class MainActivity : AppCompatActivity() {
             val provider = future.get()
             val preview = Preview.Builder().build().also { it.setSurfaceProvider(binding.viewFinder.surfaceProvider) }
             imageCapture = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).build()
-            
+
             val recorder = Recorder.Builder()
                 .setQualitySelector(QualitySelector.from(Quality.FHD, FallbackStrategy.higherQualityOrLowerThan(Quality.HD)))
                 .build()
@@ -85,7 +86,7 @@ class MainActivity : AppCompatActivity() {
         val output = ImageCapture.OutputFileOptions.Builder(contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv).build()
         imgCap.takePicture(output, ContextCompat.getMainExecutor(this), object : ImageCapture.OnImageSavedCallback {
             override fun onImageSaved(results: ImageCapture.OutputFileResults) { Toast.makeText(this@MainActivity, "Foto Tersimpan", Toast.LENGTH_SHORT).show() }
-            override fun onError(exc: ImageCapture.ImageCaptureException) { Toast.makeText(this@MainActivity, "Gagal", Toast.LENGTH_SHORT).show() }
+            override fun onError(exc: ImageCaptureException) { Toast.makeText(this@MainActivity, "Gagal", Toast.LENGTH_SHORT).show() }
         })
     }
 
@@ -95,11 +96,14 @@ class MainActivity : AppCompatActivity() {
         val name = "LIVE_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
         val cv = ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, name); put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4") }
         val output = MediaStoreOutputOptions.Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI).setContentValues(cv).build()
-        activeRecording = vidCap.output.prepareRecordingWithAudioChannel(this, output).start(ContextCompat.getMainExecutor(this)) { event ->
-            if (event is VideoRecordEvent.Start) {
-                Handler(Looper.getMainLooper()).postDelayed({ activeRecording?.stop(); activeRecording = null }, 1500)
+
+        activeRecording = vidCap.output.prepareRecording(this, output)
+            .withAudioEnabled()
+            .start(ContextCompat.getMainExecutor(this)) { event ->
+                if (event is VideoRecordEvent.Start) {
+                    Handler(Looper.getMainLooper()).postDelayed({ activeRecording?.stop(); activeRecording = null }, 1500)
+                }
             }
-        }
     }
 
     private fun stopRecording() {
