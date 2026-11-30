@@ -3,6 +3,7 @@ package com.smoothcam.clone
 import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.os.Bundle
@@ -19,13 +20,17 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.core.Camera
+import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import android.animation.ValueAnimator
 import android.util.Size
+import android.view.ScaleGestureDetector
 import androidx.appcompat.app.AlertDialog
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -62,6 +67,10 @@ class MainActivity : AppCompatActivity() {
     private var torchOn = false
     private var timerSeconds = 0
     private var stabilizerOn = true
+    private var currentZoom = 1f
+    private var zoomAnimator: ValueAnimator? = null
+    private var multiTouch = false
+    private lateinit var scaleDetector: ScaleGestureDetector
     private var downX = 0f
     private var downY = 0f
     private var downTime = 0L
@@ -85,21 +94,39 @@ class MainActivity : AppCompatActivity() {
         binding.btnTrack.setImageResource(android.R.drawable.ic_menu_recent_history)
 
         // Swipe kiri-kanan = ganti mode, tap = fokus
+        // Cubit dua jari = zoom, swipe = ganti mode, tap = fokus
+        scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val cam = camera ?: return false
+                val state = cam.cameraInfo.zoomState.value ?: return false
+                zoomAnimator?.cancel()
+                currentZoom = (currentZoom * detector.scaleFactor).coerceIn(state.minZoomRatio, state.maxZoomRatio)
+                cam.cameraControl.setZoomRatio(currentZoom)
+                return true
+            }
+        })
         binding.viewFinder.setOnTouchListener { v, event ->
+            scaleDetector.onTouchEvent(event)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    multiTouch = false
                     downX = event.x
                     downY = event.y
                     downTime = event.eventTime
                 }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    multiTouch = true
+                }
                 MotionEvent.ACTION_UP -> {
-                    val dx = event.x - downX
-                    val dy = event.y - downY
-                    val dt = event.eventTime - downTime
-                    if (abs(dx) > 150 && dt < 600) {
-                        setMode(modeIndex + if (dx < 0) 1 else -1)
-                    } else if (abs(dx) < 30 && abs(dy) < 30) {
-                        focusAt(event.x, event.y)
+                    if (!multiTouch) {
+                        val dx = event.x - downX
+                        val dy = event.y - downY
+                        val dt = event.eventTime - downTime
+                        if (abs(dx) > 150 && dt < 600) {
+                            setMode(modeIndex + if (dx < 0) 1 else -1)
+                        } else if (abs(dx) < 30 && abs(dy) < 30) {
+                            focusAt(event.x, event.y)
+                        }
                     }
                     v.performClick()
                 }
@@ -158,25 +185,64 @@ class MainActivity : AppCompatActivity() {
         future.addListener({
             val provider = future.get()
 
-            // Stabilisasi video bawaan HP (EIS). Kalau driver kamera tidak mendukung, nilai ini diabaikan.
+            // Info kamera yang sedang dipakai, untuk mengecek fitur mana yang didukung hardware
+            val camInfo: CameraInfo? = cameraSelector.filter(provider.availableCameraInfos).firstOrNull()
+
+            // Preview: stabilisasi video (EIS), hanya dipasang kalau didukung driver kamera
+            val eisOn = stabilizerOn && supports(
+                camInfo, CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+            )
             val previewBuilder = Preview.Builder()
             Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                if (stabilizerOn) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                if (eisOn) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
                 else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
             )
             val preview = previewBuilder.build().also { it.setSurfaceProvider(binding.viewFinder.surfaceProvider) }
 
-            // Foto dan video dibatasi di 1080p
+            // Foto: 1080p, dengan fokus dan exposure otomatis, serta pengurangan noise dan ketajaman tepi.
+            // Setiap setting hanya dipasang kalau HP mendukungnya, supaya kamera tidak gagal jalan.
             val resolution = ResolutionSelector.Builder()
                 .setResolutionStrategy(
                     ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
                 )
                 .build()
-            val ic = ImageCapture.Builder()
+            val icBuilder = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .setResolutionSelector(resolution)
-                .build()
+            val icExt = Camera2Interop.Extender(icBuilder)
+            icExt.setCaptureRequestOption(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+            icExt.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            if (supports(camInfo, CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES,
+                    CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
+                icExt.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            }
+            if (supports(camInfo, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
+                    CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
+                icExt.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+            }
+            if (supports(camInfo, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES,
+                    CameraMetadata.EDGE_MODE_HIGH_QUALITY)) {
+                icExt.setCaptureRequestOption(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+            }
+            if (supports(camInfo, CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES,
+                    CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)) {
+                icExt.setCaptureRequestOption(
+                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                    CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
+                )
+            }
+            if (supports(camInfo, CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
+                    CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+                icExt.setCaptureRequestOption(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                )
+            }
+            val ic = icBuilder.build()
+
+            // Video: 1080p, dengan kualitas encoder HD sebagai cadangan
             val recorder = Recorder.Builder()
                 .setQualitySelector(QualitySelector.from(Quality.FHD, FallbackStrategy.higherQualityOrLowerThan(Quality.HD)))
                 .build()
@@ -187,10 +253,19 @@ class MainActivity : AppCompatActivity() {
             try {
                 provider.unbindAll()
                 camera = provider.bindToLifecycle(this, cameraSelector, preview, ic, vc)
+                currentZoom = 1f
             } catch (e: Exception) {
                 Toast.makeText(this, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    // Cek apakah hardware kamera mendukung nilai tertentu. Kalau info tidak tersedia, dianggap tidak didukung.
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun supports(info: CameraInfo?, key: CameraCharacteristics.Key<IntArray>, value: Int): Boolean {
+        if (info == null) return false
+        val modes = Camera2CameraInfo.from(info).getCameraCharacteristic(key) ?: return false
+        return modes.contains(value)
     }
 
     // ---------- Mode: tombol dan swipe kiri-kanan ----------
@@ -251,11 +326,21 @@ class MainActivity : AppCompatActivity() {
     private fun setZoom(z: Float) {
         val cam = camera ?: return
         val state = cam.cameraInfo.zoomState.value ?: return
-        val ratio = z.coerceIn(state.minZoomRatio, state.maxZoomRatio)
-        if (ratio != z) {
-            Toast.makeText(this, "Zoom ${z}× tidak didukung, memakai ${"%.1f".format(ratio)}×", Toast.LENGTH_SHORT).show()
+        val end = z.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+        if (end != z) {
+            Toast.makeText(this, "Zoom ${z}× tidak didukung, memakai ${"%.1f".format(end)}×", Toast.LENGTH_SHORT).show()
         }
-        cam.cameraControl.setZoomRatio(ratio)
+        // Zoom berubah bertahap supaya tidak patah-patah
+        zoomAnimator?.cancel()
+        zoomAnimator = ValueAnimator.ofFloat(currentZoom, end).apply {
+            duration = 300
+            addUpdateListener { anim ->
+                val v = anim.animatedValue as Float
+                currentZoom = v
+                cam.cameraControl.setZoomRatio(v)
+            }
+            start()
+        }
     }
 
     private fun showSettings() {
