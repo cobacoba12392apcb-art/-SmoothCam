@@ -28,11 +28,13 @@ jobs:
 
     - name: Build with Gradle
       run: |
-        cd SmoothCamClone
+        PROJECT_DIR=$(find . -name "build.gradle.kts" -maxdepth 2 -not -path '*/.*' -exec dirname {} \; | head -n 1)
+        echo "Building in $PROJECT_DIR"
+        cd "$PROJECT_DIR"
         gradle assembleDebug
 
     - name: Upload APK
       uses: actions/upload-artifact@v4
       with:
         name: SmoothCam-APK
-        path: SmoothCamClone/app/build/outputs/apk/debug/app-debug.apk
+        path: "**/build/outputs/apk/debug/app-debug.apk"
