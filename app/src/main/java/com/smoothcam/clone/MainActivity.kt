@@ -4,6 +4,20 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.view.VelocityTracker
+import android.view.ViewConfiguration
+import android.view.animation.DecelerateInterpolator
+import kotlin.math.min
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
+import android.net.Uri
+import java.nio.ByteBuffer
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Canvas
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Rect
@@ -79,6 +93,10 @@ class MainActivity : AppCompatActivity() {
     private var torchOn = false
     private var timerSeconds = 0
     private var stabilizerOn = true
+    private var watermarkOn = false
+    private var slowMoFps = 30
+    private var activeFps = 30
+    private var fpsChip: TextView? = null
     private var currentZoom = 1f
     private var zoomAnimator: ValueAnimator? = null
     private var multiTouch = false
@@ -86,6 +104,9 @@ class MainActivity : AppCompatActivity() {
     private var downX = 0f
     private var downY = 0f
     private var downTime = 0L
+    private var dragging = false
+    private var velocityTracker: VelocityTracker? = null
+    private val touchSlop by lazy { ViewConfiguration.get(this@MainActivity).scaledTouchSlop }
     private val photoExecutor = Executors.newSingleThreadExecutor()
     private var photoBusy = false
 
@@ -119,30 +140,55 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
         })
+        // Geser kiri-kanan: layar kamera ikut jari, lalu meluncur ke mode berikutnya atau kembali ke tengah.
+        // Tap = fokus, cubit dua jari = zoom.
         binding.viewFinder.setOnTouchListener { v, event ->
             scaleDetector.onTouchEvent(event)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     multiTouch = false
+                    dragging = false
                     downX = event.x
                     downY = event.y
                     downTime = event.eventTime
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
+                    pageViews().forEach { it.animate().cancel() }
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     multiTouch = true
+                    if (dragging) {
+                        dragging = false
+                        resetPage(animated = false)
+                    }
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (!multiTouch) {
+                MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(event)
+                    if (!multiTouch && !scaleDetector.isInProgress) {
                         val dx = event.x - downX
                         val dy = event.y - downY
-                        val dt = event.eventTime - downTime
-                        if (abs(dx) > 150 && dt < 600) {
-                            setMode(modeIndex + if (dx < 0) 1 else -1)
-                        } else if (abs(dx) < 30 && abs(dy) < 30) {
-                            focusAt(event.x, event.y)
-                        }
+                        if (!dragging && abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.5f) dragging = true
+                        if (dragging) followFinger(dx)
                     }
+                }
+                MotionEvent.ACTION_UP -> {
+                    velocityTracker?.addMovement(event)
+                    if (dragging) {
+                        velocityTracker?.computeCurrentVelocity(1000)
+                        finishSwipe(event.x - downX, velocityTracker?.xVelocity ?: 0f)
+                    } else if (!multiTouch && abs(event.x - downX) < 30 && abs(event.y - downY) < 30) {
+                        focusAt(event.x, event.y)
+                    }
+                    dragging = false
+                    velocityTracker?.recycle()
+                    velocityTracker = null
                     v.performClick()
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) resetPage(animated = true)
+                    dragging = false
+                    velocityTracker?.recycle()
+                    velocityTracker = null
                 }
             }
             true
@@ -215,22 +261,37 @@ class MainActivity : AppCompatActivity() {
             )
             val preview = previewBuilder.build().also { it.setSurfaceProvider(binding.viewFinder.surfaceProvider) }
 
-            // Coba kualitas maksimal dulu. Kalau HP menolak kombinasinya, jatuh ke setelan lama (foto 1080p, video FHD).
+            // Resolusi dikunci 1080p. Kalau fps yang diminta ditolak HP, otomatis turun (120 -> 60 -> 30).
             try {
-                bindUseCases(provider, preview, camInfo, eisOn, highQuality = true)
-            } catch (e: Exception) {
-                try {
-                    bindUseCases(provider, preview, camInfo, eisOn, highQuality = false)
-                } catch (e2: Exception) {
-                    Toast.makeText(this, "Error: ${e2.message}", Toast.LENGTH_SHORT).show()
+                val used = bindWithFallback(provider, preview, camInfo, eisOn)
+                if (used != slowMoFps) {
+                    Toast.makeText(this, "${slowMoFps} fps tidak didukung, pakai ${used} fps", Toast.LENGTH_LONG).show()
+                    slowMoFps = used
                 }
+                fpsChip?.text = "${used}fps"
+            } catch (e: Exception) {
+                Toast.makeText(this, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun bindUseCases(provider: ProcessCameraProvider, preview: Preview, camInfo: CameraInfo?, eisOn: Boolean, highQuality: Boolean) {
-        val ic = buildImageCapture(camInfo, highQuality)
-        val vc = buildVideoCapture(camInfo, eisOn, highQuality)
+    private fun bindWithFallback(provider: ProcessCameraProvider, preview: Preview, camInfo: CameraInfo?, eisOn: Boolean): Int {
+        var lastError: Exception? = null
+        for (fps in listOf(slowMoFps, 60, 30).filter { it <= slowMoFps }.distinct()) {
+            try {
+                bindUseCases(provider, preview, camInfo, eisOn, fps)
+                activeFps = fps
+                return fps
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("Kamera gagal dinyalakan")
+    }
+
+    private fun bindUseCases(provider: ProcessCameraProvider, preview: Preview, camInfo: CameraInfo?, eisOn: Boolean, fps: Int) {
+        val ic = buildImageCapture(camInfo, false)
+        val vc = buildVideoCapture(camInfo, eisOn, fps)
         provider.unbindAll()
         camera = provider.bindToLifecycle(this, cameraSelector, preview, ic, vc)
         imageCapture = ic
@@ -255,7 +316,7 @@ class MainActivity : AppCompatActivity() {
                 .build()
         }
         val icBuilder = ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setResolutionSelector(resolution)
             .setJpegQuality(100)
         val icExt = Camera2Interop.Extender(icBuilder)
@@ -293,12 +354,11 @@ class MainActivity : AppCompatActivity() {
     // Video: 1080p, 60fps, bitrate setinggi mungkin, EIS ON, continuous autofocus.
     // Nilai EIS dan AF sengaja SAMA dengan yang dipakai Preview / ImageCapture supaya tidak bentrok antar use case.
     @OptIn(ExperimentalCamera2Interop::class)
-    private fun buildVideoCapture(camInfo: CameraInfo?, eisOn: Boolean, highQuality: Boolean): VideoCapture<Recorder> {
+    private fun buildVideoCapture(camInfo: CameraInfo?, eisOn: Boolean, fps: Int): VideoCapture<Recorder> {
         val recorderBuilder = Recorder.Builder()
             .setQualitySelector(QualitySelector.from(Quality.FHD, FallbackStrategy.higherQualityOrLowerThan(Quality.HD)))
-        if (highQuality) recorderBuilder.setTargetVideoEncodingBitRate(maxVideoBitrate())
         val vcBuilder = VideoCapture.Builder(recorderBuilder.build())
-        if (highQuality) vcBuilder.setTargetFrameRate(Range(60, 60))
+        if (fps > 30) vcBuilder.setTargetFrameRate(Range(fps, fps))
         val vcExt = Camera2Interop.Extender(vcBuilder)
         vcExt.setCaptureRequestOption(
             CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
@@ -335,6 +395,48 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Mode: tombol dan swipe kiri-kanan ----------
 
+    private fun pageViews(): List<View> = listOf(binding.viewFinder, gridOverlay)
+
+    // Layar ikut jari dengan redaman supaya terasa seperti halaman yang ditarik
+    private fun followFinger(dx: Float) {
+        val w = binding.viewFinder.width.toFloat().coerceAtLeast(1f)
+        val offset = dx.coerceIn(-w * 0.5f, w * 0.5f) * 0.6f
+        val fade = 1f - min(abs(offset) / w, 0.4f)
+        pageViews().forEach {
+            it.translationX = offset
+            it.alpha = fade
+        }
+    }
+
+    // Lepas jari: kalau cukup jauh atau cepat, pindah mode dengan halaman baru masuk dari sisi sebaliknya.
+    // Kalau tidak cukup, kembali ke tengah.
+    private fun finishSwipe(dx: Float, vx: Float) {
+        val w = binding.viewFinder.width.toFloat().coerceAtLeast(1f)
+        val far = abs(dx) > w * 0.2f || abs(vx) > 900f
+        if (!far) {
+            resetPage(animated = true)
+            return
+        }
+        val dir = if (dx < 0) 1 else -1
+        setMode(modeIndex + dir)
+        pageViews().forEach {
+            it.translationX = dir * w * 0.35f
+            it.alpha = 0.4f
+            it.animate().translationX(0f).alpha(1f).setDuration(240).setInterpolator(DecelerateInterpolator()).start()
+        }
+    }
+
+    private fun resetPage(animated: Boolean) {
+        pageViews().forEach {
+            if (animated) {
+                it.animate().translationX(0f).alpha(1f).setDuration(200).setInterpolator(DecelerateInterpolator()).start()
+            } else {
+                it.translationX = 0f
+                it.alpha = 1f
+            }
+        }
+    }
+
     private fun setMode(index: Int) {
         modeIndex = ((index % 4) + 4) % 4
         isRecordingVideo = modeIndex == 0
@@ -369,6 +471,8 @@ class MainActivity : AppCompatActivity() {
         for (z in listOf(0.6f, 1f, 2f, 3f, 5f)) {
             zoomBar.addView(chip(if (z < 1f) "0,6×" else "${z.toInt()}×") { setZoom(z) })
         }
+        fpsChip = chip("30fps") { cycleFps() }
+        zoomBar.addView(fpsChip)
 
         val lp = ConstraintLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomToTop = binding.modeSelector.id
@@ -409,14 +513,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSettings() {
-        val options = arrayOf("Stabilisasi video bawaan HP")
-        val checked = booleanArrayOf(stabilizerOn)
+        val options = arrayOf("Stabilisasi video bawaan HP", "Watermark SmoothCam di foto")
+        val checked = booleanArrayOf(stabilizerOn, watermarkOn)
         AlertDialog.Builder(this)
             .setTitle("Pengaturan")
-            .setMultiChoiceItems(options, checked) { _, _, isChecked -> stabilizerOn = isChecked }
+            .setMultiChoiceItems(options, checked) { _, which, isChecked ->
+                if (which == 0) stabilizerOn = isChecked else watermarkOn = isChecked
+            }
             .setPositiveButton("Simpan") { _, _ -> startCamera() }
             .setNegativeButton("Batal", null)
             .show()
+    }
+
+    // Tombol fps: 30 -> 60 -> 120 -> 30. Berlaku saat mulai rekam video berikutnya.
+    private fun cycleFps() {
+        if (activeRecording != null) {
+            Toast.makeText(this, "Stop rekam dulu", Toast.LENGTH_SHORT).show()
+            return
+        }
+        slowMoFps = when (slowMoFps) { 30 -> 60; 60 -> 120; else -> 30 }
+        Toast.makeText(this, "Video ${slowMoFps} fps" + if (slowMoFps > 30) " (salinan gerak lambat otomatis)" else "", Toast.LENGTH_SHORT).show()
+        startCamera()
     }
 
     private fun cycleTimer() {
@@ -618,7 +735,7 @@ class MainActivity : AppCompatActivity() {
                             val r = (p shr 16) and 0xFF
                             val g = (p shr 8) and 0xFF
                             val b = p and 0xFF
-                            val wt = lut[(r * 77 + g * 150 + b * 29) shr 8]
+                            val wt = lut[(r * 77 + g * 150 + b * 29) shr 8] * (if (k == n / 2) 1.5f else 1f)
                             sr += r * wt; sg += g * wt; sb += b * wt; sw += wt
                         }
                         val rr = (sr / sw).toInt().coerceIn(0, 255)
@@ -639,6 +756,7 @@ class MainActivity : AppCompatActivity() {
 
         try {
             sharpen(result)
+            if (watermarkOn) drawWatermark(result)
             FileOutputStream(out).use { result.compress(Bitmap.CompressFormat.JPEG, 100, it) }
         } finally {
             result.recycle()
@@ -661,12 +779,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Tulis teks kecil di pojok kiri bawah foto. Dipanggil hanya kalau watermark ON di Pengaturan.
+    private fun drawWatermark(bmp: Bitmap) {
+        val canvas = Canvas(bmp)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = bmp.width * 0.03f
+            setShadowLayer(bmp.width * 0.004f, 0f, 0f, Color.BLACK)
+        }
+        val x = bmp.width * 0.03f
+        val y = bmp.height - bmp.width * 0.03f
+        canvas.drawText("SmoothCam", x, y, paint)
+    }
+
     // Sharpen ringan 3x3, diproses per pita dan langsung di bitmap yang sama (tanpa salinan penuh).
     private fun sharpen(bmp: Bitmap) {
         val w = bmp.width
         val h = bmp.height
         if (w < 3 || h < 3) return
-        val amt = 80                    // kekuatan, skala 256 (80 = sekitar 0,31)
+        val amt = 48                    // kekuatan, skala 256 (48 = sekitar 0,19)
         val center = 256 + 4 * amt
         val bandRows = (1_000_000 / w).coerceIn(16, 512)
         var prev = IntArray(w)          // baris asli tepat di atas pita
@@ -722,11 +853,94 @@ class MainActivity : AppCompatActivity() {
                 if (event is VideoRecordEvent.Start) {
                     Toast.makeText(this, "Merekam...", Toast.LENGTH_SHORT).show()
                 }
+                if (event is VideoRecordEvent.Finalize) onRecordingFinalized(event)
             }
     }
 
+    // Setelah rekam di 60/120 fps, buat salinan SLO_ dengan timestamp diregangkan supaya diputar 30 fps (gerak lambat).
+    // Hanya video, tanpa audio, dan tanpa encode ulang (frame disalin), jadi cepat.
+    private fun onRecordingFinalized(event: VideoRecordEvent.Finalize) {
+        if (event.hasError() || activeFps <= 30) return
+        val src = event.outputResults.outputUri
+        val factor = activeFps / 30
+        photoExecutor.execute { makeSlowMo(src, factor) }
+    }
+
+    private fun makeSlowMo(src: Uri, factor: Int) {
+        val name = "SLO_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
+        val cv = ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, name); put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4") }
+        val dst = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)
+        var ok = false
+        if (dst != null) {
+            try {
+                retimeVideo(src, dst, factor)
+                ok = true
+            } catch (t: Throwable) {
+                contentResolver.delete(dst, null, null)
+            }
+        }
+        runOnUiThread {
+            Toast.makeText(this, if (ok) "Slow motion tersimpan" else "Slow motion gagal", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun retimeVideo(src: Uri, dst: Uri, factor: Int) {
+        val inPfd = contentResolver.openFileDescriptor(src, "r") ?: throw IllegalStateException("Sumber tidak terbuka")
+        val outPfd = contentResolver.openFileDescriptor(dst, "w") ?: throw IllegalStateException("Tujuan tidak terbuka")
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        try {
+            extractor.setDataSource(inPfd.fileDescriptor)
+            var track = -1
+            for (i in 0 until extractor.trackCount) {
+                if (extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
+                    track = i
+                    break
+                }
+            }
+            if (track < 0) throw IllegalStateException("Tidak ada track video")
+            extractor.selectTrack(track)
+            val format = extractor.getTrackFormat(track)
+
+            val rotation = contentResolver.openFileDescriptor(src, "r")?.use { rfd ->
+                MediaMetadataRetriever().run {
+                    try {
+                        setDataSource(rfd.fileDescriptor)
+                        extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                    } finally {
+                        release()
+                    }
+                }
+            } ?: 0
+
+            val mx = MediaMuxer(outPfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = mx
+            mx.setOrientationHint(rotation)
+            val outTrack = mx.addTrack(format)
+            mx.start()
+
+            val buf = ByteBuffer.allocate(4 * 1024 * 1024)
+            val info = MediaCodec.BufferInfo()
+            while (true) {
+                val size = extractor.readSampleData(buf, 0)
+                if (size < 0) break
+                info.offset = 0
+                info.size = size
+                info.presentationTimeUs = extractor.sampleTime * factor
+                info.flags = extractor.sampleFlags
+                mx.writeSampleData(outTrack, buf, info)
+                extractor.advance()
+            }
+            mx.stop()
+        } finally {
+            muxer?.release()
+            extractor.release()
+            inPfd.close()
+            outPfd.close()
+        }
+    }
+
     private fun takeLivePhoto() {
-        takePhoto(hdr = false)
         val vidCap = videoCapture ?: return
         val name = "LIVE_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
         val cv = ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, name); put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4") }
@@ -736,10 +950,11 @@ class MainActivity : AppCompatActivity() {
             .withAudioEnabled()
             .start(ContextCompat.getMainExecutor(this)) { event ->
                 if (event is VideoRecordEvent.Start) {
+                    Handler(Looper.getMainLooper()).postDelayed({ takePhoto(hdr = false) }, 300)
                     Handler(Looper.getMainLooper()).postDelayed({
                         activeRecording?.stop()
                         activeRecording = null
-                    }, 1500)
+                    }, 1800)
                 }
             }
     }
