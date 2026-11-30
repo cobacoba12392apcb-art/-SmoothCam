@@ -25,6 +25,10 @@ import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import android.util.Size
+import androidx.appcompat.app.AlertDialog
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
@@ -46,19 +50,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var gridOverlay: GridOverlayView
     private lateinit var zoomBar: LinearLayout
-    private lateinit var qualityChip: TextView
 
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var camera: Camera? = null
     private var activeRecording: Recording? = null
     private var cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-    private var quality: Quality = Quality.FHD
     private var modeIndex = 1          // 0 = Video, 1 = Photo, 2 = Pro (sementara seperti Photo), 3 = Live Photo
     private var isRecordingVideo = false
     private var isLivePhoto = false
     private var torchOn = false
     private var timerSeconds = 0
+    private var stabilizerOn = true
     private var downX = 0f
     private var downY = 0f
     private var downTime = 0L
@@ -137,7 +140,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnTrack.setOnClickListener { cycleTimer() }
-        binding.btnSettings.setOnClickListener { Toast.makeText(this, "Pengaturan belum tersedia", Toast.LENGTH_SHORT).show() }
+        binding.btnSettings.setOnClickListener { showSettings() }
     }
 
     // Dipanggil setelah user menjawab dialog izin. Tanpa ini, kamera tidak jalan sampai app dibuka ulang.
@@ -159,13 +162,23 @@ class MainActivity : AppCompatActivity() {
             val previewBuilder = Preview.Builder()
             Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                if (stabilizerOn) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
             )
             val preview = previewBuilder.build().also { it.setSurfaceProvider(binding.viewFinder.surfaceProvider) }
 
-            val ic = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).build()
+            // Foto dan video dibatasi di 1080p
+            val resolution = ResolutionSelector.Builder()
+                .setResolutionStrategy(
+                    ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                )
+                .build()
+            val ic = ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setResolutionSelector(resolution)
+                .build()
             val recorder = Recorder.Builder()
-                .setQualitySelector(QualitySelector.from(quality, FallbackStrategy.lowerQualityOrHigherThan(quality)))
+                .setQualitySelector(QualitySelector.from(Quality.FHD, FallbackStrategy.higherQualityOrLowerThan(Quality.HD)))
                 .build()
             val vc = VideoCapture.withOutput(recorder)
             imageCapture = ic
@@ -216,8 +229,6 @@ class MainActivity : AppCompatActivity() {
         for (z in listOf(0.6f, 1f, 2f, 3f, 5f)) {
             zoomBar.addView(chip(if (z < 1f) "0,6×" else "${z.toInt()}×") { setZoom(z) })
         }
-        qualityChip = chip(qualityLabel()) { cycleQuality() }
-        zoomBar.addView(qualityChip)
 
         val lp = ConstraintLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomToTop = binding.modeSelector.id
@@ -247,21 +258,15 @@ class MainActivity : AppCompatActivity() {
         cam.cameraControl.setZoomRatio(ratio)
     }
 
-    private fun qualityLabel(): String = when (quality) {
-        Quality.UHD -> "4K"
-        Quality.FHD -> "1080"
-        else -> "720"
-    }
-
-    private fun cycleQuality() {
-        quality = when (quality) {
-            Quality.UHD -> Quality.FHD
-            Quality.FHD -> Quality.HD
-            else -> Quality.UHD
-        }
-        qualityChip.text = qualityLabel()
-        Toast.makeText(this, "Resolusi ${qualityLabel()}", Toast.LENGTH_SHORT).show()
-        startCamera()
+    private fun showSettings() {
+        val options = arrayOf("Stabilisasi video bawaan HP")
+        val checked = booleanArrayOf(stabilizerOn)
+        AlertDialog.Builder(this)
+            .setTitle("Pengaturan")
+            .setMultiChoiceItems(options, checked) { _, _, isChecked -> stabilizerOn = isChecked }
+            .setPositiveButton("Simpan") { _, _ -> startCamera() }
+            .setNegativeButton("Batal", null)
+            .show()
     }
 
     private fun cycleTimer() {
