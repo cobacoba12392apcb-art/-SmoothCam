@@ -4,6 +4,15 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.widget.HorizontalScrollView
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.os.Build
+import kotlin.math.sqrt
 import android.view.VelocityTracker
 import android.view.ViewConfiguration
 import android.view.animation.DecelerateInterpolator
@@ -97,6 +106,12 @@ class MainActivity : AppCompatActivity() {
     private var slowMoFps = 30
     private var activeFps = 30
     private var fpsChip: TextView? = null
+    private val filterNames = listOf("Normal", "Dramatis Sejuk", "Hangat", "Vivid", "Hitam Putih", "Vintage")
+    private var filterIndex = 0
+    private var filterBar: HorizontalScrollView? = null
+    private val filterChips = mutableListOf<TextView>()
+    private lateinit var sensorManager: SensorManager
+    private var gyroMagnitude = 0f
     private var currentZoom = 1f
     private var zoomAnimator: ValueAnimator? = null
     private var multiTouch = false
@@ -125,6 +140,7 @@ class MainActivity : AppCompatActivity() {
         // Panel cinematic belum punya fungsi, jadi disembunyikan dulu
         binding.panelCinematic.visibility = View.GONE
 
+        sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
         buildZoomBar()
         binding.btnTrack.setImageResource(android.R.drawable.ic_menu_recent_history)
 
@@ -244,6 +260,7 @@ class MainActivity : AppCompatActivity() {
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
             val provider = future.get()
+            binding.viewFinder.scaleX = if (cameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA) -1f else 1f
 
             // Info kamera yang sedang dipakai, untuk mengecek fitur mana yang didukung hardware
             val camInfo: CameraInfo? = cameraSelector.filter(provider.availableCameraInfos).firstOrNull()
@@ -326,13 +343,17 @@ class MainActivity : AppCompatActivity() {
                 CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
             icExt.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
-        if (supports(camInfo, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
-                CameraMetadata.NOISE_REDUCTION_MODE_FAST)) {
-            icExt.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+        val nrMode = if (supports(camInfo, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
+                CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            else CameraMetadata.NOISE_REDUCTION_MODE_FAST
+        if (supports(camInfo, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, nrMode)) {
+            icExt.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
         }
-        if (supports(camInfo, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES,
-                CameraMetadata.EDGE_MODE_FAST)) {
-            icExt.setCaptureRequestOption(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
+        val edgeMode = if (supports(camInfo, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES,
+                CameraMetadata.EDGE_MODE_HIGH_QUALITY)) CameraMetadata.EDGE_MODE_HIGH_QUALITY
+            else CameraMetadata.EDGE_MODE_FAST
+        if (supports(camInfo, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES, edgeMode)) {
+            icExt.setCaptureRequestOption(CaptureRequest.EDGE_MODE, edgeMode)
         }
         if (supports(camInfo, CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES,
                 CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)) {
@@ -481,6 +502,69 @@ class MainActivity : AppCompatActivity() {
             bottomMargin = dp(12)
         }
         container.addView(zoomBar, lp)
+
+        // Tombol Filter di bar zoom, dan strip filter di atasnya (disembunyikan dulu)
+        zoomBar.addView(chip("Filter") { toggleFilterBar() })
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        filterNames.forEachIndexed { i, name ->
+            val tv = chip(name) { selectFilter(i) }
+            filterChips.add(tv)
+            bar.addView(tv)
+        }
+        val scroll = HorizontalScrollView(this).apply {
+            visibility = View.GONE
+            isHorizontalScrollBarEnabled = false
+            addView(bar)
+        }
+        filterBar = scroll
+        val filterLp = ConstraintLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomToTop = zoomBar.id
+            startToStart = ConstraintLayout.LayoutParams.PARENT_ID
+            endToEnd = ConstraintLayout.LayoutParams.PARENT_ID
+            bottomMargin = dp(8)
+        }
+        container.addView(scroll, filterLp)
+        highlightFilter()
+    }
+
+    private fun toggleFilterBar() {
+        val bar = filterBar ?: return
+        bar.visibility = if (bar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+    }
+
+    private fun selectFilter(i: Int) {
+        filterIndex = i
+        highlightFilter()
+        Toast.makeText(this, "Filter: ${filterNames[i]}", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun highlightFilter() {
+        filterChips.forEachIndexed { i, tv ->
+            tv.setTextColor(ContextCompat.getColor(this, if (i == filterIndex) R.color.accent_yellow else R.color.text_sub))
+        }
+    }
+
+    // Filter warna diterapkan ke hasil foto (bukan preview)
+    private fun applyFilter(bmp: Bitmap) {
+        val cm = when (filterIndex) {
+            1 -> ColorMatrix(floatArrayOf(1.05f, 0f, 0f, 0f, 0f, 0f, 1.02f, 0f, 0f, 0f, 0f, 0f, 1.15f, 0f, 0f, 0f, 0f, 0f, 1f, 0f))
+            2 -> ColorMatrix(floatArrayOf(1.08f, 0f, 0f, 0f, 6f, 0f, 1.02f, 0f, 0f, 0f, 0f, 0f, 0.92f, 0f, -4f, 0f, 0f, 0f, 1f, 0f))
+            3 -> ColorMatrix().apply { setSaturation(1.35f) }
+            4 -> ColorMatrix().apply { setSaturation(0f) }
+            5 -> ColorMatrix(floatArrayOf(0.393f, 0.769f, 0.189f, 0f, 0f, 0.349f, 0.686f, 0.168f, 0f, 0f, 0.272f, 0.534f, 0.131f, 0f, 0f, 0f, 0f, 0f, 1f, 0f))
+            else -> return
+        }
+        val copy = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return
+        try {
+            val paint = Paint().apply { colorFilter = ColorMatrixColorFilter(cm) }
+            Canvas(bmp).drawBitmap(copy, 0f, 0f, paint)
+        } finally {
+            copy.recycle()
+        }
     }
 
     private fun chip(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
@@ -550,7 +634,8 @@ class MainActivity : AppCompatActivity() {
     private fun focusAt(x: Float, y: Float) {
         val cam = camera ?: return
         val point = binding.viewFinder.meteringPointFactory.createPoint(x, y)
-        cam.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
+        // disableAutoCancel: fokus tetap terkunci setelah tap, sampai tap berikutnya
+        cam.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(point).disableAutoCancel().build())
     }
 
     private fun toggleTorch() {
@@ -575,7 +660,7 @@ class MainActivity : AppCompatActivity() {
         val cam = camera
         val name = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
         val mainExec = ContextCompat.getMainExecutor(this)
-        val bracket = if (hdr) hdrExposureIndexes(cam) else null
+        val bracket = if (hdr && isHandSteady()) hdrExposureIndexes(cam) else null
         val originalEv = cam?.cameraInfo?.exposureState?.exposureCompensationIndex ?: 0
         val steps: List<Int?> = bracket ?: listOf(null)   // null = jangan ubah exposure
         val frames = mutableListOf<File>()
@@ -756,6 +841,7 @@ class MainActivity : AppCompatActivity() {
 
         try {
             sharpen(result)
+            applyFilter(result)
             if (watermarkOn) drawWatermark(result)
             FileOutputStream(out).use { result.compress(Bitmap.CompressFormat.JPEG, 100, it) }
         } finally {
@@ -779,6 +865,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Teks watermark: merek dan model HP otomatis, contoh "SmoothCam · OPPO CPH2577"
+    private fun watermarkText(): String {
+        val brand = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
+        return "SmoothCam · $brand ${Build.MODEL}"
+    }
+
     // Tulis teks kecil di pojok kiri bawah foto. Dipanggil hanya kalau watermark ON di Pengaturan.
     private fun drawWatermark(bmp: Bitmap) {
         val canvas = Canvas(bmp)
@@ -789,7 +881,7 @@ class MainActivity : AppCompatActivity() {
         }
         val x = bmp.width * 0.03f
         val y = bmp.height - bmp.width * 0.03f
-        canvas.drawText("SmoothCam", x, y, paint)
+        canvas.drawText(watermarkText(), x, y, paint)
     }
 
     // Sharpen ringan 3x3, diproses per pita dan langsung di bitmap yang sama (tanpa salinan penuh).
@@ -964,6 +1056,31 @@ class MainActivity : AppCompatActivity() {
         activeRecording = null
         Toast.makeText(this, "Video Tersimpan", Toast.LENGTH_SHORT).show()
     }
+
+    private val gyroListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            val x = event.values[0]
+            val y = event.values[1]
+            val z = event.values[2]
+            gyroMagnitude = sqrt(x * x + y * y + z * z)
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
+    override fun onResume() {
+        super.onResume()
+        sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+            sensorManager.registerListener(gyroListener, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        sensorManager.unregisterListener(gyroListener)
+    }
+
+    // HP dianggap diam kalau gerakan rotasinya kecil. Saat bergerak, HDR dimatikan supaya tidak ada bayangan.
+    private fun isHandSteady(): Boolean = gyroMagnitude < 0.25f
 
     override fun onDestroy() {
         super.onDestroy()
