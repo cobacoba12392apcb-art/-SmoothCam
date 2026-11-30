@@ -9,7 +9,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
-import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -48,7 +47,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var gridOverlay: GridOverlayView
     private lateinit var zoomBar: LinearLayout
     private lateinit var qualityChip: TextView
-    private lateinit var gestureDetector: GestureDetector
 
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
@@ -61,6 +59,9 @@ class MainActivity : AppCompatActivity() {
     private var isLivePhoto = false
     private var torchOn = false
     private var timerSeconds = 0
+    private var downX = 0f
+    private var downY = 0f
+    private var downTime = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -80,25 +81,26 @@ class MainActivity : AppCompatActivity() {
         buildZoomBar()
         binding.btnTrack.setImageResource(android.R.drawable.ic_menu_recent_history)
 
-        gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onDown(e: MotionEvent): Boolean = true
-
-            override fun onSingleTapUp(e: MotionEvent): Boolean {
-                focusAt(e.x, e.y)
-                return true
-            }
-
-            override fun onFling(e1: MotionEvent?, e2: MotionEvent?, velocityX: Float, velocityY: Float): Boolean {
-                if (e1 == null || e2 == null) return false
-                val dx = e2.x - e1.x
-                if (abs(dx) > 150 && abs(velocityX) > 600) {
-                    setMode(modeIndex + if (dx < 0) 1 else -1)
+        // Swipe kiri-kanan = ganti mode, tap = fokus
+        binding.viewFinder.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                    downTime = event.eventTime
                 }
-                return true
+                MotionEvent.ACTION_UP -> {
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    val dt = event.eventTime - downTime
+                    if (abs(dx) > 150 && dt < 600) {
+                        setMode(modeIndex + if (dx < 0) 1 else -1)
+                    } else if (abs(dx) < 30 && abs(dy) < 30) {
+                        focusAt(event.x, event.y)
+                    }
+                    v.performClick()
+                }
             }
-        })
-        binding.viewFinder.setOnTouchListener { _, event ->
-            gestureDetector.onTouchEvent(event)
             true
         }
 
