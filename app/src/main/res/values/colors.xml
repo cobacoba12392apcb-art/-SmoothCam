@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_dark">#000000</color>
+    <color name="glass_bg">#55000000</color>
+    <color name="glass_stroke">#33FFFFFF</color>
+    <color name="accent_yellow">#FFC107</color>
+    <color name="text_main">#FFFFFF</color>
+    <color name="text_sub">#AAAAAA</color>
+</resources>
