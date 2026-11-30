@@ -24,11 +24,10 @@ jobs:
         gradle-version: 8.2
 
     - name: Build with Gradle
-      working-directory: ./SmoothCam
       run: gradle assembleDebug
 
     - name: Upload APK
       uses: actions/upload-artifact@v4
       with:
         name: SmoothCam-APK
-        path: SmoothCam/app/build/outputs/apk/debug/app-debug.apk
+        path: app/build/outputs/apk/debug/app-debug.apk
