@@ -103,6 +103,8 @@ class MainActivity : AppCompatActivity() {
     private var timerSeconds = 0
     private var stabilizerOn = true
     private var watermarkOn = false
+    private var mirrorFrontPreview = true
+    private var mirrorFrontPhoto = true
     private var slowMoFps = 30
     private var activeFps = 30
     private var fpsChip: TextView? = null
@@ -260,7 +262,7 @@ class MainActivity : AppCompatActivity() {
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
             val provider = future.get()
-            binding.viewFinder.scaleX = if (cameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA) -1f else 1f
+            binding.viewFinder.scaleX = if (cameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA && mirrorFrontPreview) -1f else 1f
 
             // Info kamera yang sedang dipakai, untuk mengecek fitur mana yang didukung hardware
             val camInfo: CameraInfo? = cameraSelector.filter(provider.availableCameraInfos).firstOrNull()
@@ -343,15 +345,11 @@ class MainActivity : AppCompatActivity() {
                 CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
             icExt.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
-        val nrMode = if (supports(camInfo, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
-                CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
-            else CameraMetadata.NOISE_REDUCTION_MODE_FAST
+        val nrMode = CameraMetadata.NOISE_REDUCTION_MODE_FAST
         if (supports(camInfo, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, nrMode)) {
             icExt.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
         }
-        val edgeMode = if (supports(camInfo, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES,
-                CameraMetadata.EDGE_MODE_HIGH_QUALITY)) CameraMetadata.EDGE_MODE_HIGH_QUALITY
-            else CameraMetadata.EDGE_MODE_FAST
+        val edgeMode = CameraMetadata.EDGE_MODE_FAST
         if (supports(camInfo, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES, edgeMode)) {
             icExt.setCaptureRequestOption(CaptureRequest.EDGE_MODE, edgeMode)
         }
@@ -381,11 +379,23 @@ class MainActivity : AppCompatActivity() {
         val vcBuilder = VideoCapture.Builder(recorderBuilder.build())
         if (fps > 30) vcBuilder.setTargetFrameRate(Range(fps, fps))
         val vcExt = Camera2Interop.Extender(vcBuilder)
-        vcExt.setCaptureRequestOption(
-            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-            if (eisOn) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
-            else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
-        )
+        // Stabilisasi paling kuat yang didukung HP: preview stabilization (Android 13+), kalau tidak ada pakai EIS biasa
+        val stabMode = when {
+            !eisOn -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            supports(camInfo, CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION) ->
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+            else -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+        }
+        vcExt.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stabMode)
+        // OIS (stabilisasi optik) untuk video, kalau lensa mendukung
+        if (eisOn && supports(camInfo, CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
+                CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+            vcExt.setCaptureRequestOption(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+            )
+        }
         if (supports(camInfo, CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES,
                 CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
             vcExt.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
@@ -548,6 +558,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Cerminkan foto kiri-kanan (untuk foto kamera depan)
+    private fun flipHorizontal(bmp: Bitmap) {
+        val copy = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return
+        try {
+            val canvas = Canvas(bmp)
+            canvas.save()
+            canvas.scale(-1f, 1f, bmp.width / 2f, bmp.height / 2f)
+            canvas.drawBitmap(copy, 0f, 0f, null)
+            canvas.restore()
+        } finally {
+            copy.recycle()
+        }
+    }
+
     // Filter warna diterapkan ke hasil foto (bukan preview)
     private fun applyFilter(bmp: Bitmap) {
         val cm = when (filterIndex) {
@@ -597,12 +621,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSettings() {
-        val options = arrayOf("Stabilisasi video bawaan HP", "Watermark SmoothCam di foto")
-        val checked = booleanArrayOf(stabilizerOn, watermarkOn)
+        val options = arrayOf(
+            "Stabilisasi video bawaan HP",
+            "Watermark SmoothCam di foto",
+            "Balik preview kamera depan",
+            "Balik foto kamera depan"
+        )
+        val checked = booleanArrayOf(stabilizerOn, watermarkOn, mirrorFrontPreview, mirrorFrontPhoto)
         AlertDialog.Builder(this)
             .setTitle("Pengaturan")
             .setMultiChoiceItems(options, checked) { _, which, isChecked ->
-                if (which == 0) stabilizerOn = isChecked else watermarkOn = isChecked
+                when (which) {
+                    0 -> stabilizerOn = isChecked
+                    1 -> watermarkOn = isChecked
+                    2 -> mirrorFrontPreview = isChecked
+                    else -> mirrorFrontPhoto = isChecked
+                }
             }
             .setPositiveButton("Simpan") { _, _ -> startCamera() }
             .setNegativeButton("Batal", null)
@@ -664,6 +698,7 @@ class MainActivity : AppCompatActivity() {
         val originalEv = cam?.cameraInfo?.exposureState?.exposureCompensationIndex ?: 0
         val steps: List<Int?> = bracket ?: listOf(null)   // null = jangan ubah exposure
         val frames = mutableListOf<File>()
+        val flipFront = cameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA && mirrorFrontPhoto
 
         fun restoreEv() {
             if (bracket != null) cam?.cameraControl?.setExposureCompensationIndex(originalEv)
@@ -678,7 +713,7 @@ class MainActivity : AppCompatActivity() {
 
         fun finish() {
             restoreEv()
-            photoExecutor.execute { processAndSave(frames, name) }
+            photoExecutor.execute { processAndSave(frames, name, flipFront) }
         }
 
         fun shoot(i: Int) {
@@ -723,11 +758,11 @@ class MainActivity : AppCompatActivity() {
 
     // Jalan di thread background: gabung frame, sharpen, simpan ke galeri.
     // Kalau gagal (misal memori habis), simpan frame tengah apa adanya supaya foto tidak hilang.
-    private fun processAndSave(frames: List<File>, name: String) {
+    private fun processAndSave(frames: List<File>, name: String, flipH: Boolean) {
         val merged = File(cacheDir, "merged_$name.jpg")
         var saved = false
         try {
-            fuseAndSharpen(frames, merged)
+            fuseAndSharpen(frames, merged, flipH)
             saveToGallery(merged, name)
             saved = true
         } catch (t: Throwable) {
@@ -760,7 +795,7 @@ class MainActivity : AppCompatActivity() {
     // Diproses per pita baris supaya tidak butuh memori sebesar 3 foto penuh.
     // Kalau resolusi sensor terlalu besar untuk heap aplikasi, hasil gabungan diturunkan 2x per sisi.
     @Suppress("DEPRECATION")
-    private fun fuseAndSharpen(files: List<File>, out: File) {
+    private fun fuseAndSharpen(files: List<File>, out: File, flipH: Boolean) {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(files[0].absolutePath, bounds)
         val srcW = bounds.outWidth
@@ -841,6 +876,7 @@ class MainActivity : AppCompatActivity() {
 
         try {
             sharpen(result)
+            if (flipH) flipHorizontal(result)
             applyFilter(result)
             if (watermarkOn) drawWatermark(result)
             FileOutputStream(out).use { result.compress(Bitmap.CompressFormat.JPEG, 100, it) }
@@ -889,7 +925,7 @@ class MainActivity : AppCompatActivity() {
         val w = bmp.width
         val h = bmp.height
         if (w < 3 || h < 3) return
-        val amt = 48                    // kekuatan, skala 256 (48 = sekitar 0,19)
+        val amt = 16                    // kekuatan, skala 256 (16 = sekitar 0,06)
         val center = 256 + 4 * amt
         val bandRows = (1_000_000 / w).coerceIn(16, 512)
         var prev = IntArray(w)          // baris asli tepat di atas pita
