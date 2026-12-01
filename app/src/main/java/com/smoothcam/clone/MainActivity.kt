@@ -1,5 +1,8 @@
 package com.smoothcam.clone
 
+import android.graphics.drawable.GradientDrawable
+import android.graphics.Typeface
+import android.view.GestureDetector
 import android.Manifest
 import android.animation.ValueAnimator
 import android.content.ContentValues
@@ -133,6 +136,19 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
     private var zoomAnimator: ValueAnimator? = null
     private var torchOn = false
     private var targetFps = 30
+    private var recFps = 30
+    private val stripViews = mutableListOf<TextView>()
+
+    private companion object {
+        const val MODE_VIDEO = 0
+        const val MODE_PHOTO = 1
+        const val MODE_LIVE = 3
+        const val MODE_SLOMO = 4
+        const val MODE_CINE = 5
+        const val VIDEO_BITRATE = 12_000_000
+        val stripModes = listOf(MODE_SLOMO, MODE_CINE, MODE_VIDEO, MODE_PHOTO, MODE_LIVE)
+        val stripLabels = listOf("SLO-MO", "CINEMATIC", "VIDEO", "PHOTO", "Foto Live")
+    }
 
     // Rekaman
     private var mediaRecorder: MediaRecorder? = null
@@ -198,10 +214,7 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
                 doCapture()
             }
         }
-        binding.modeVideo.setOnClickListener { setMode(0) }
-        binding.modePhoto.setOnClickListener { setMode(1) }
-        binding.modePro.setOnClickListener { setMode(2) }
-        binding.modeCine.setOnClickListener { setMode(3) }
+        buildModeStrip()
 
         binding.btnFlip.setOnClickListener {
             if (isRecording) { toast("Stop rekam dulu"); return@setOnClickListener }
@@ -492,7 +505,7 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
             b.set(CaptureRequest.FLASH_MODE,
                 if (torchOn) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF)
         }
-        pickFpsRange(ch, targetFps)?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+        pickFpsRange(ch, if (mediaRecorder != null) recFps else targetFps)?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         applyZoom(b, ch)
     }
 
@@ -658,8 +671,8 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
 
     private fun doCapture() {
         when (modeIndex) {
-            0 -> if (isRecording) finishRecording(keep = true) else startRecording(live = false)
-            3 -> if (!isRecording) startRecording(live = true)
+            MODE_VIDEO, MODE_SLOMO, MODE_CINE -> if (isRecording) finishRecording(keep = true) else startRecording(live = false)
+            MODE_LIVE -> if (!isRecording) startRecording(live = true)
             else -> takePhoto()
         }
     }
@@ -826,6 +839,11 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
             return
         }
 
+        val slomo = modeIndex == MODE_SLOMO
+        val slomoFps = if (slomo && characteristics?.let { pickFpsRange(it, 60) } != null) 60 else 30
+        if (slomo && slomoFps == 30) toast("HP tidak dukung 60fps, SLO-MO 30fps")
+        recFps = if (slomo) slomoFps else targetFps
+        val recSize = if (slomo) Size(1280, 720) else videoSize
         val withAudio = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
         val rec = MediaRecorder()
@@ -836,9 +854,9 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
             rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             rec.setOutputFile(pfd.fileDescriptor)
             rec.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            rec.setVideoEncodingBitRate(maxVideoBitrate())
-            rec.setVideoFrameRate(targetFps)
-            rec.setVideoSize(videoSize.width, videoSize.height)
+            rec.setVideoEncodingBitRate(VIDEO_BITRATE)
+            rec.setVideoFrameRate(recFps)
+            rec.setVideoSize(recSize.width, recSize.height)
             rec.setOrientationHint(sensorOrientation)
             if (withAudio) {
                 rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
@@ -1043,7 +1061,7 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
             return
         }
         val dir = if (dx < 0) 1 else -1
-        setMode(modeIndex + dir)
+        stepMode(dir)
         pageViews().forEach {
             it.translationX = dir * w * 0.35f
             it.alpha = 0.4f
@@ -1064,19 +1082,75 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
 
     // ---------- Mode ----------
 
-    private fun setMode(index: Int) {
+    private fun buildModeStrip() {
+        val strip = binding.modeSelector
+        strip.removeAllViews()
+        stripViews.clear()
+        stripLabels.forEach { label ->
+            val tv = TextView(this).apply {
+                text = label
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+            }
+            stripViews.add(tv)
+            strip.addView(tv)
+        }
+        val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                val idx = stripViews.indexOfFirst { e.x >= it.left && e.x <= it.right }
+                if (idx >= 0) setMode(stripModes[idx])
+                return true
+            }
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+                if (e1 == null || abs(vx) < abs(vy) || abs(e2.x - e1.x) < dp(30)) return false
+                stepMode(if (vx < 0) 1 else -1)
+                return true
+            }
+        })
+        strip.setOnTouchListener { _, e -> detector.onTouchEvent(e) }
+        refreshModeStrip()
+    }
+
+    private fun refreshModeStrip() {
+        val pill = GradientDrawable().apply {
+            cornerRadius = dp(16).toFloat()
+            setColor(0x33FFC107)
+        }
+        stripModes.forEachIndexed { i, mode ->
+            val tv = stripViews.getOrNull(i) ?: return@forEachIndexed
+            val sel = mode == modeIndex
+            tv.setTextColor(ContextCompat.getColor(this, if (sel) R.color.accent_yellow else R.color.text_sub))
+            tv.typeface = if (sel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            tv.background = if (sel) pill else null
+            val scale = if (sel) 1.08f else 1f
+            tv.animate().scaleX(scale).scaleY(scale).setDuration(180).start()
+        }
+    }
+
+    private fun setMode(mode: Int) {
         if (isRecording) {
             toast("Stop rekam dulu")
             return
         }
-        modeIndex = ((index % 4) + 4) % 4
-        val tvs = listOf(binding.modeVideo, binding.modePhoto, binding.modePro, binding.modeCine)
-        tvs.forEachIndexed { i, tv ->
-            tv.setTextColor(ContextCompat.getColor(this, if (i == modeIndex) R.color.accent_yellow else R.color.text_sub))
-        }
-        val label = if (modeIndex == 2) "Pro belum tersedia, memakai Photo"
-        else "Mode " + listOf("Video", "Photo", "Pro", "Live Photo")[modeIndex]
-        toast(label)
+        modeIndex = mode
+        refreshModeStrip()
+        toast(
+            when (mode) {
+                MODE_SLOMO -> "SLO-MO 720p 60fps"
+                MODE_CINE -> "CINEMATIC: rekam video, blur menyusul"
+                MODE_VIDEO -> "VIDEO 1080p 30fps"
+                MODE_LIVE -> "Foto Live"
+                else -> "PHOTO"
+            }
+        )
+    }
+
+    private fun stepMode(dir: Int) {
+        val pos = stripModes.indexOf(modeIndex).coerceAtLeast(0)
+        val next = (pos + dir).coerceIn(0, stripModes.lastIndex)
+        if (next != pos) setMode(stripModes[next])
     }
 
     // ---------- Bar zoom, fps, dan filter ----------
