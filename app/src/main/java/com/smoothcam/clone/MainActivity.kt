@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.content.Intent
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.widget.HorizontalScrollView
@@ -82,6 +83,7 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.roundToInt
@@ -143,6 +145,7 @@ class MainActivity : AppCompatActivity() {
         binding.panelCinematic.visibility = View.GONE
 
         sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
+        setupGalleryButton()
         buildZoomBar()
         binding.btnTrack.setImageResource(android.R.drawable.ic_menu_recent_history)
 
@@ -296,21 +299,24 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindWithFallback(provider: ProcessCameraProvider, preview: Preview, camInfo: CameraInfo?, eisOn: Boolean): Int {
         var lastError: Exception? = null
-        for (fps in listOf(slowMoFps, 60, 30).filter { it <= slowMoFps }.distinct()) {
-            try {
-                bindUseCases(provider, preview, camInfo, eisOn, fps)
-                activeFps = fps
-                return fps
-            } catch (e: Exception) {
-                lastError = e
+        for (safe in listOf(false, true)) {
+            for (fps in listOf(slowMoFps, 60, 30).filter { it <= slowMoFps }.distinct()) {
+                try {
+                    bindUseCases(provider, preview, camInfo, eisOn, fps, safe)
+                    activeFps = fps
+                    if (safe) Toast.makeText(this, "Mode aman: 1080p, stabilisasi standar", Toast.LENGTH_LONG).show()
+                    return fps
+                } catch (e: Exception) {
+                    lastError = e
+                }
             }
         }
         throw lastError ?: IllegalStateException("Kamera gagal dinyalakan")
     }
 
-    private fun bindUseCases(provider: ProcessCameraProvider, preview: Preview, camInfo: CameraInfo?, eisOn: Boolean, fps: Int) {
-        val ic = buildImageCapture(camInfo, false)
-        val vc = buildVideoCapture(camInfo, eisOn, fps)
+    private fun bindUseCases(provider: ProcessCameraProvider, preview: Preview, camInfo: CameraInfo?, eisOn: Boolean, fps: Int, safe: Boolean) {
+        val ic = buildImageCapture(camInfo, !safe)
+        val vc = buildVideoCapture(camInfo, eisOn, fps, safe)
         provider.unbindAll()
         camera = provider.bindToLifecycle(this, cameraSelector, preview, ic, vc)
         imageCapture = ic
@@ -322,10 +328,18 @@ class MainActivity : AppCompatActivity() {
     // Setiap setting hanya dipasang kalau HP mendukungnya, supaya kamera tidak gagal jalan.
     @OptIn(ExperimentalCamera2Interop::class)
     private fun buildImageCapture(camInfo: CameraInfo?, highQuality: Boolean): ImageCapture {
-        val resolution = ResolutionSelector.Builder()
-            .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
-            .setAllowedResolutionMode(ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE)
-            .build()
+        val resolution = if (highQuality) {
+            ResolutionSelector.Builder()
+                .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+                .setAllowedResolutionMode(ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE)
+                .build()
+        } else {
+            ResolutionSelector.Builder()
+                .setResolutionStrategy(
+                    ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                )
+                .build()
+        }
         val icBuilder = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setResolutionSelector(resolution)
@@ -337,9 +351,8 @@ class MainActivity : AppCompatActivity() {
                 CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
             icExt.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
-        val nrMode = if (supports(camInfo, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
-                CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
-            else CameraMetadata.NOISE_REDUCTION_MODE_FAST
+        // FAST: noise reduction HIGH menghaluskan tekstur, jadi detail hilang dan foto terlihat burem
+        val nrMode = CameraMetadata.NOISE_REDUCTION_MODE_FAST
         if (supports(camInfo, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, nrMode)) {
             icExt.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
         }
@@ -369,23 +382,26 @@ class MainActivity : AppCompatActivity() {
     // Video: 1080p, 60fps, bitrate setinggi mungkin, EIS ON, continuous autofocus.
     // Nilai EIS dan AF sengaja SAMA dengan yang dipakai Preview / ImageCapture supaya tidak bentrok antar use case.
     @OptIn(ExperimentalCamera2Interop::class)
-    private fun buildVideoCapture(camInfo: CameraInfo?, eisOn: Boolean, fps: Int): VideoCapture<Recorder> {
+    private fun buildVideoCapture(camInfo: CameraInfo?, eisOn: Boolean, fps: Int, safe: Boolean): VideoCapture<Recorder> {
         val recorderBuilder = Recorder.Builder()
-            .setQualitySelector(QualitySelector.from(Quality.UHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD)))
+            .setQualitySelector(
+                if (safe) QualitySelector.from(Quality.FHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.HD))
+                else QualitySelector.from(Quality.FHD, FallbackStrategy.higherQualityOrLowerThan(Quality.HD))
+            )
         val vcBuilder = VideoCapture.Builder(recorderBuilder.build())
         if (fps > 30) vcBuilder.setTargetFrameRate(Range(fps, fps))
         val vcExt = Camera2Interop.Extender(vcBuilder)
         // Stabilisasi paling kuat yang didukung HP: preview stabilization (Android 13+), kalau tidak ada pakai EIS biasa
         val stabMode = when {
             !eisOn -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
-            supports(camInfo, CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
+            !safe && supports(camInfo, CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
                 CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION) ->
                 CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
             else -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
         }
         vcExt.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stabMode)
         // OIS (stabilisasi optik) untuk video, kalau lensa mendukung
-        if (eisOn && supports(camInfo, CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
+        if (eisOn && !safe && supports(camInfo, CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
                 CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
             vcExt.setCaptureRequestOption(
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
@@ -482,7 +498,7 @@ class MainActivity : AppCompatActivity() {
         when {
             isRecordingVideo -> if (activeRecording != null) stopRecording() else startVideo()
             isLivePhoto -> takeLivePhoto()
-            else -> takePhoto(hdr = false)
+            else -> takePhoto()
         }
     }
 
@@ -664,8 +680,10 @@ class MainActivity : AppCompatActivity() {
     private fun focusAt(x: Float, y: Float) {
         val cam = camera ?: return
         val point = binding.viewFinder.meteringPointFactory.createPoint(x, y)
-        // disableAutoCancel: fokus tetap terkunci setelah tap, sampai tap berikutnya
-        cam.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(point).disableAutoCancel().build())
+        // Fokus di titik yang di-tap ditahan 3 detik, lalu kembali ke continuous AF supaya tetap mengikuti objek yang bergerak
+        cam.cameraControl.startFocusAndMetering(
+            FocusMeteringAction.Builder(point).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+        )
     }
 
     private fun toggleTorch() {
@@ -680,91 +698,46 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Foto dan video ----------
 
-    // Foto: HDR 3 frame (-2, 0, +2 EV) lalu digabung, lalu di-sharpen. Kalau HP tidak support exposure compensation,
-    // atau hdr = false (Live Photo), cukup 1 frame lalu tetap di-sharpen.
-    private fun takePhoto(hdr: Boolean = true) {
+    // Foto: satu jepretan dengan exposure otomatis yang sudah stabil, lalu di-sharpen.
+    // Tidak ada bracketing: hasil akhir hanya memakai satu frame, jadi frame tambahan cuma menambah waktu tunggu
+    // dan membuat auto exposure bolak-balik. Dengan satu jepretan, foto lebih cepat dan lebih sedikit berisiko ghosting.
+    private fun takePhoto() {
         val imgCap = imageCapture ?: return
         if (photoBusy) return
         photoBusy = true
 
-        val cam = camera
         val name = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
         val mainExec = ContextCompat.getMainExecutor(this)
-        val bracket = if (hdr && isHandSteady()) hdrExposureIndexes(cam) else null
-        val originalEv = cam?.cameraInfo?.exposureState?.exposureCompensationIndex ?: 0
-        val steps: List<Int?> = bracket ?: listOf(null)   // null = jangan ubah exposure
-        val frames = mutableListOf<File>()
         val flipFront = cameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA && mirrorFrontPhoto
+        val file = File(cacheDir, "frame_${name}_0.jpg")
 
-        fun restoreEv() {
-            if (bracket != null) cam?.cameraControl?.setExposureCompensationIndex(originalEv)
-        }
-
-        fun fail() {
-            restoreEv()
-            frames.forEach { it.delete() }
-            photoBusy = false
-            Toast.makeText(this, "Gagal", Toast.LENGTH_SHORT).show()
-        }
-
-        fun finish() {
-            restoreEv()
-            photoExecutor.execute { processAndSave(frames, name, flipFront) }
-        }
-
-        fun shoot(i: Int) {
-            if (i >= steps.size) { finish(); return }
-            val ev = steps[i]
-            val go = {
-                val file = File(cacheDir, "frame_${name}_$i.jpg")
-                frames.add(file)
-                imgCap.takePicture(
-                    ImageCapture.OutputFileOptions.Builder(file).build(),
-                    mainExec,
-                    object : ImageCapture.OnImageSavedCallback {
-                        override fun onImageSaved(results: ImageCapture.OutputFileResults) { shoot(i + 1) }
-                        override fun onError(exc: ImageCaptureException) { fail() }
-                    }
-                )
+        imgCap.takePicture(
+            ImageCapture.OutputFileOptions.Builder(file).build(),
+            mainExec,
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(results: ImageCapture.OutputFileResults) {
+                    photoExecutor.execute { processAndSave(listOf(file), name, flipFront) }
+                }
+                override fun onError(exc: ImageCaptureException) {
+                    file.delete()
+                    photoBusy = false
+                    Toast.makeText(this@MainActivity, "Gagal", Toast.LENGTH_SHORT).show()
+                }
             }
-            if (ev != null && cam != null) {
-                // Tunggu exposure baru benar-benar terpasang, plus jeda singkat supaya AE stabil
-                cam.cameraControl.setExposureCompensationIndex(ev).addListener({
-                    Handler(Looper.getMainLooper()).postDelayed({ go() }, 150)
-                }, mainExec)
-            } else {
-                go()
-            }
-        }
-        shoot(0)
-    }
-
-    // Index exposure compensation untuk -2 EV, 0, +2 EV. null kalau HP tidak support.
-    private fun hdrExposureIndexes(cam: Camera?): List<Int>? {
-        val state = cam?.cameraInfo?.exposureState ?: return null
-        if (!state.isExposureCompensationSupported) return null
-        val step = state.exposureCompensationStep.toFloat()
-        if (step <= 0f) return null
-        val range = state.exposureCompensationRange
-        val under = (-2f / step).roundToInt().coerceIn(range.lower, range.upper)
-        val over = (2f / step).roundToInt().coerceIn(range.lower, range.upper)
-        if (under >= 0 || over <= 0) return null
-        return listOf(under, 0, over)
+        )
     }
 
     // Jalan di thread background: gabung frame, sharpen, simpan ke galeri.
     // Kalau gagal (misal memori habis), simpan frame tengah apa adanya supaya foto tidak hilang.
     private fun processAndSave(frames: List<File>, name: String, flipH: Boolean) {
         val merged = File(cacheDir, "merged_$name.jpg")
-        var saved = false
+        var savedUri: Uri? = null
         try {
             fuseAndSharpen(frames, merged, flipH)
-            saveToGallery(merged, name)
-            saved = true
+            savedUri = saveToGallery(merged, name)
         } catch (t: Throwable) {
             try {
-                saveToGallery(frames[frames.size / 2], name)
-                saved = true
+                savedUri = saveToGallery(frames[frames.size / 2], name)
             } catch (t2: Throwable) {
             }
         } finally {
@@ -773,11 +746,37 @@ class MainActivity : AppCompatActivity() {
         }
         runOnUiThread {
             photoBusy = false
-            Toast.makeText(this, if (saved) "Foto Tersimpan" else "Gagal", Toast.LENGTH_SHORT).show()
+            val uri = savedUri
+            if (uri != null) {
+                lastPhotoUri = uri
+                try {
+                    binding.imgGallery.setImageURI(uri)
+                } catch (e: Exception) {
+                    // Thumbnail gagal ditampilkan, foto tetap tersimpan
+                }
+            }
+            Toast.makeText(this, if (uri != null) "Foto Tersimpan" else "Gagal", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun saveToGallery(file: File, name: String) {
+    private var lastPhotoUri: Uri? = null
+
+    // Thumbnail di kiri bawah: klik untuk membuka foto terakhir di galeri
+    private fun setupGalleryButton() {
+        binding.imgGallery.setOnClickListener {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(lastPhotoUri ?: MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            try {
+                startActivity(intent)
+            } catch (e: Exception) {
+                Toast.makeText(this, "Galeri tidak ditemukan", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun saveToGallery(file: File, name: String): Uri {
         val cv = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_$name")
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
@@ -785,50 +784,13 @@ class MainActivity : AppCompatActivity() {
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
             ?: throw IllegalStateException("Gagal membuat file di galeri")
         contentResolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
+        return uri
     }
 
     // Gabung frame (exposure fusion: tiap piksel diberi bobot sesuai seberapa "pas" terangnya), lalu sharpen, lalu JPEG 100.
     // Diproses per pita baris supaya tidak butuh memori sebesar 3 foto penuh.
     // Kalau resolusi sensor terlalu besar untuk heap aplikasi, hasil gabungan diturunkan 2x per sisi.
     @Suppress("DEPRECATION")
-    // Bandingkan frame pertama dan terakhir dalam resolusi kecil. Kecerahan dinormalisasi karena exposure memang beda.
-    private fun isMotionBetweenFrames(files: List<File>): Boolean {
-        val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
-        val first = BitmapFactory.decodeFile(files.first().absolutePath, opts) ?: return false
-        val last = BitmapFactory.decodeFile(files.last().absolutePath, opts)
-        if (last == null) {
-            first.recycle()
-            return false
-        }
-        try {
-            if (first.width != last.width || first.height != last.height) return true
-            val w = first.width
-            val h = first.height
-            val a = IntArray(w * h)
-            val b = IntArray(w * h)
-            first.getPixels(a, 0, w, 0, 0, w, h)
-            last.getPixels(b, 0, w, 0, 0, w, h)
-            val la = FloatArray(a.size) { lumOf(a[it]) }
-            val lb = FloatArray(b.size) { lumOf(b[it]) }
-            val meanA = la.average().toFloat().coerceAtLeast(1f)
-            val meanB = lb.average().toFloat().coerceAtLeast(1f)
-            var sum = 0f
-            for (i in la.indices) sum += abs(la[i] / meanA - lb[i] / meanB)
-            val relDiff = sum / la.size
-            return relDiff > 0.35f
-        } finally {
-            first.recycle()
-            last.recycle()
-        }
-    }
-
-    private fun lumOf(c: Int): Float {
-        val r = (c shr 16) and 0xFF
-        val g = (c shr 8) and 0xFF
-        val b = c and 0xFF
-        return 0.299f * r + 0.587f * g + 0.114f * b
-    }
-
     private fun fuseAndSharpen(allFiles: List<File>, out: File, flipH: Boolean) {
         // Kalau objek bergerak di antara jepretan, penggabungan bikin ganda. Pakai frame tengah saja.
         // Penggabungan frame dimatikan: pakai satu frame saja
@@ -962,7 +924,7 @@ class MainActivity : AppCompatActivity() {
         val w = bmp.width
         val h = bmp.height
         if (w < 3 || h < 3) return
-        val amt = 16                    // kekuatan, skala 256 (16 = sekitar 0,06)
+        val amt = 32                    // kekuatan, skala 256 (32 = sekitar 0,125)
         val center = 256 + 4 * amt
         val bandRows = (1_000_000 / w).coerceIn(16, 512)
         var prev = IntArray(w)          // baris asli tepat di atas pita
@@ -1115,7 +1077,7 @@ class MainActivity : AppCompatActivity() {
             .withAudioEnabled()
             .start(ContextCompat.getMainExecutor(this)) { event ->
                 if (event is VideoRecordEvent.Start) {
-                    Handler(Looper.getMainLooper()).postDelayed({ takePhoto(hdr = false) }, 300)
+                    Handler(Looper.getMainLooper()).postDelayed({ takePhoto() }, 300)
                     Handler(Looper.getMainLooper()).postDelayed({
                         activeRecording?.stop()
                         activeRecording = null
