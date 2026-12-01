@@ -322,18 +322,10 @@ class MainActivity : AppCompatActivity() {
     // Setiap setting hanya dipasang kalau HP mendukungnya, supaya kamera tidak gagal jalan.
     @OptIn(ExperimentalCamera2Interop::class)
     private fun buildImageCapture(camInfo: CameraInfo?, highQuality: Boolean): ImageCapture {
-        val resolution = if (highQuality) {
-            ResolutionSelector.Builder()
-                .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
-                .setAllowedResolutionMode(ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE)
-                .build()
-        } else {
-            ResolutionSelector.Builder()
-                .setResolutionStrategy(
-                    ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
-                )
-                .build()
-        }
+        val resolution = ResolutionSelector.Builder()
+            .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+            .setAllowedResolutionMode(ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE)
+            .build()
         val icBuilder = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setResolutionSelector(resolution)
@@ -345,11 +337,15 @@ class MainActivity : AppCompatActivity() {
                 CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
             icExt.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
-        val nrMode = CameraMetadata.NOISE_REDUCTION_MODE_FAST
+        val nrMode = if (supports(camInfo, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
+                CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            else CameraMetadata.NOISE_REDUCTION_MODE_FAST
         if (supports(camInfo, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, nrMode)) {
             icExt.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
         }
-        val edgeMode = CameraMetadata.EDGE_MODE_FAST
+        val edgeMode = if (supports(camInfo, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES,
+                CameraMetadata.EDGE_MODE_HIGH_QUALITY)) CameraMetadata.EDGE_MODE_HIGH_QUALITY
+            else CameraMetadata.EDGE_MODE_FAST
         if (supports(camInfo, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES, edgeMode)) {
             icExt.setCaptureRequestOption(CaptureRequest.EDGE_MODE, edgeMode)
         }
@@ -375,7 +371,7 @@ class MainActivity : AppCompatActivity() {
     @OptIn(ExperimentalCamera2Interop::class)
     private fun buildVideoCapture(camInfo: CameraInfo?, eisOn: Boolean, fps: Int): VideoCapture<Recorder> {
         val recorderBuilder = Recorder.Builder()
-            .setQualitySelector(QualitySelector.from(Quality.FHD, FallbackStrategy.higherQualityOrLowerThan(Quality.HD)))
+            .setQualitySelector(QualitySelector.from(Quality.UHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD)))
         val vcBuilder = VideoCapture.Builder(recorderBuilder.build())
         if (fps > 30) vcBuilder.setTargetFrameRate(Range(fps, fps))
         val vcExt = Camera2Interop.Extender(vcBuilder)
