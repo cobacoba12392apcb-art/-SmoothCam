@@ -146,6 +146,16 @@ class MainActivity : AppCompatActivity() {
 
         sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
         setupGalleryButton()
+        debugText = TextView(this).apply {
+            setTextColor(Color.YELLOW)
+            setBackgroundColor(Color.argb(170, 0, 0, 0))
+            textSize = 12f
+            text = "debug: menunggu kamera"
+        }
+        (binding.root as ViewGroup).addView(
+            debugText,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
         buildZoomBar()
         binding.btnTrack.setImageResource(android.R.drawable.ic_menu_recent_history)
 
@@ -261,7 +271,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
+    private var debugText: TextView? = null
+
+    private fun dbg(msg: String) {
+        runOnUiThread { debugText?.text = msg }
+    }
+
     private fun startCamera() {
+        dbg("mulai: ${Build.MODEL}, belakang=${cameraSelector == CameraSelector.DEFAULT_BACK_CAMERA}")
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
             val provider = future.get()
@@ -291,8 +308,10 @@ class MainActivity : AppCompatActivity() {
                     slowMoFps = used
                 }
                 fpsChip?.text = "${used}fps"
+                dbg("OK: fps=$used, stabil=$eisOn")
             } catch (e: Exception) {
                 Toast.makeText(this, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
+                dbg("GAGAL: ${e.javaClass.simpleName}: ${e.message}")
             }
         }, ContextCompat.getMainExecutor(this))
     }
