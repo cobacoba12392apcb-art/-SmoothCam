@@ -558,8 +558,8 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         // Rumus resmi Camera2: belakang = sensor - rotasi layar, depan = sensor + rotasi layar
         val rawRot = if (cameraFront) (sensorOrientation + displayDeg) % 360
                      else (sensorOrientation - displayDeg + 360) % 360
-        // Hasil uji di HP: preview kebalik 90 derajat searah jarum jam, jadi arah putar dibalik
-        val rot = (360 - rawRot) % 360
+        // Uji di HP: rot 90 dan 270 sama-sama meleset 90 derajat ke arah berlawanan, jadi yang benar di tengah (0 untuk belakang)
+        val rot = (rawRot - 90 + 360) % 360
         val bw = previewSize.width.toFloat()
         val bh = previewSize.height.toFloat()
         val sx = vw / bw   // cara TextureView meregangkan buffer ke layar
