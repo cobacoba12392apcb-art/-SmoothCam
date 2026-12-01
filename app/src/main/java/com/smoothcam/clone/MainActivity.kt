@@ -171,7 +171,7 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
     private var mirrorFrontPreview = true
     private var mirrorFrontPhoto = true
     private var fpsChip: TextView? = null
-    private val filterNames = listOf("Normal", "Dramatis Sejuk", "Hangat", "Vivid", "Hitam Putih", "Vintage")
+    private val filterNames = listOf("Normal", "Dramatis Sejuk", "Hangat", "Vivid", "Hitam Putih", "Vintage", "Daun")
     private var filterIndex = 0
     private var filterBar: HorizontalScrollView? = null
     private val filterChips = mutableListOf<TextView>()
@@ -350,8 +350,8 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         photoSize = chooseSize(map.getOutputSizes(ImageFormat.JPEG), photoMaxW, photoMaxH) ?: Size(1920, 1080)
         videoSize = chooseSize(
             map.getOutputSizes(MediaRecorder::class.java),
-            if (safeMode) 1920 else 3840,
-            if (safeMode) 1080 else 2160
+            1920,
+            1080
         ) ?: Size(1920, 1080)
 
         binding.viewFinder.surfaceTexture?.setDefaultBufferSize(previewSize.width, previewSize.height)
@@ -428,7 +428,8 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         if (recorderSurface != null) builder.addTarget(recorderSurface)
         requestBuilder = builder
 
-        val targets = listOfNotNull(preview, reader.surface, recorderSurface)
+        val targets = if (recorderSurface == null || recordLive) listOfNotNull(preview, reader.surface, recorderSurface)
+            else listOfNotNull(preview, recorderSurface)
         try {
             device.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
@@ -485,22 +486,32 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         } else {
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
         }
+        // PRO CAMERA ENGINE: gunakan kontrol otomatis yang benar-benar tersedia di sensor.
         setIfSupported(b, ch, CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES,
             CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        setIfSupported(b, ch, CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES,
+            CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+
+        // Photo/video denoise dan edge processing: HIGH_QUALITY hanya dipasang jika didukung.
+        // Jangan mematikan noise reduction pada daylight; sensor kecil tetap bisa menghasilkan noise.
         setIfSupported(b, ch, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
             CaptureRequest.NOISE_REDUCTION_MODE,
             if (daylight) CameraMetadata.NOISE_REDUCTION_MODE_OFF else CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
         setIfSupported(b, ch, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES,
             CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+        setIfSupported(b, ch, CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES,
+            CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
+
+        // Saat merekam gunakan EIS bila tersedia. Untuk foto/preview gunakan OIS bila tersedia.
+        val recordingVideo = mediaRecorder != null
         setIfSupported(b, ch, CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
-            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
-        if (stabilizerOn) {
-            setIfSupported(b, ch, CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON)
-        } else {
-            setIfSupported(b, ch, CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
-        }
+            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+            if (!recordingVideo && stabilizerOn) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+            else CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+        setIfSupported(b, ch, CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+            if (recordingVideo && stabilizerOn) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+            else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
         if (ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) {
             b.set(CaptureRequest.FLASH_MODE,
                 if (torchOn) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF)
@@ -536,20 +547,32 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
             ?: pool.minByOrNull { it.width.toLong() * it.height }
     }
 
-    // Rotasi preview untuk mode portrait: isi layar tanpa distorsi
+    // Transform preview untuk layar portrait: buffer kamera diputar sesuai orientasi layar, isi layar tanpa distorsi
     private fun configureTransform() {
         val view = binding.viewFinder
         val vw = view.width.toFloat()
         val vh = view.height.toFloat()
         if (vw == 0f || vh == 0f) return
+        val displayDeg = windowManager.defaultDisplay.rotation * 90
+        // Rumus resmi Camera2: belakang = sensor - rotasi layar, depan = sensor + rotasi layar
+        val rot = if (cameraFront) (sensorOrientation + displayDeg) % 360
+                  else (sensorOrientation - displayDeg + 360) % 360
+        val bw = previewSize.width.toFloat()
+        val bh = previewSize.height.toFloat()
+        val sx = vw / bw   // cara TextureView meregangkan buffer ke layar
+        val sy = vh / bh
+        val swapped = rot == 90 || rot == 270
+        val rw = if (swapped) bh else bw
+        val rh = if (swapped) bw else bh
+        val s = max(vw / rw, vh / rh)  // isi layar penuh tanpa distorsi
         val cx = vw / 2f
         val cy = vh / 2f
-        val w = previewSize.width.toFloat()
-        val h = previewSize.height.toFloat()
-        val k = max(vw / h, vh / w)
         val m = Matrix()
-        m.postScale(w * k / vw, h * k / vh, cx, cy)
-        m.postRotate(sensorOrientation.toFloat(), cx, cy)
+        m.postTranslate(-cx, -cy)
+        m.postScale(1f / sx, 1f / sy)
+        m.postRotate(rot.toFloat())
+        m.postScale(s, s)
+        m.postTranslate(cx, cy)
         view.setTransform(m)
     }
 
@@ -772,6 +795,10 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
     private fun saveProcessed(jpeg: ByteArray, fileName: String, flip: Boolean): Uri? {
         val bmp = decodeUpright(jpeg, flip)
         try {
+            // PHOTO ENHANCER pipeline: edge-aware denoise -> exposure/contrast -> natural sharpening.
+            // Semua pemrosesan dilakukan pada foto hasil sensor, bukan sekadar preview UI.
+            reduceImageNoise(bmp)
+            correctPhotoExposure(bmp)
             sharpen(bmp)
             applyFilter(bmp)
             if (watermarkOn) drawWatermark(bmp)
@@ -780,6 +807,104 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
             }
         } finally {
             bmp.recycle()
+        }
+    }
+
+    /**
+     * Edge-aware denoise ringan per baris. Pixel yang berbeda jauh dari pusat dianggap tepi
+     * sehingga tidak ikut dirata-ratakan. Pemrosesan per baris menghindari alokasi array 8MP.
+     */
+    private fun reduceImageNoise(bmp: Bitmap) {
+        val w = bmp.width
+        val h = bmp.height
+        if (w < 3 || h < 3) return
+        val previous = IntArray(w)
+        val current = IntArray(w)
+        val next = IntArray(w)
+        val output = IntArray(w)
+        bmp.getPixels(previous, 0, w, 0, 0, w, 1)
+        bmp.getPixels(current, 0, w, 0, 1, w, 1)
+
+        for (y in 1 until h - 1) {
+            bmp.getPixels(next, 0, w, 0, y + 1, w, 1)
+            System.arraycopy(current, 0, output, 0, w)
+            for (x in 1 until w - 1) {
+                val center = current[x]
+                val centerLuma = (((center shr 16) and 255) * 30 +
+                    ((center shr 8) and 255) * 59 + (center and 255) * 11) / 100
+                var sumR = ((center shr 16) and 255) * 5
+                var sumG = ((center shr 8) and 255) * 5
+                var sumB = (center and 255) * 5
+                var weight = 5
+                for (n in 0 until 8) {
+                    val neighbor = when (n) {
+                        0 -> previous[x - 1]; 1 -> previous[x]; 2 -> previous[x + 1]
+                        3 -> current[x - 1]; 4 -> current[x + 1]
+                        5 -> next[x - 1]; 6 -> next[x]; else -> next[x + 1]
+                    }
+                    val luma = (((neighbor shr 16) and 255) * 30 +
+                        ((neighbor shr 8) and 255) * 59 + (neighbor and 255) * 11) / 100
+                    if (kotlin.math.abs(luma - centerLuma) <= 22) {
+                        sumR += (neighbor shr 16) and 255
+                        sumG += (neighbor shr 8) and 255
+                        sumB += neighbor and 255
+                        weight++
+                    }
+                }
+                output[x] = Color.rgb(sumR / weight, sumG / weight, sumB / weight)
+            }
+            bmp.setPixels(output, 0, w, 0, y, w, 1)
+            System.arraycopy(current, 0, previous, 0, w)
+            System.arraycopy(next, 0, current, 0, w)
+        }
+    }
+
+    /** Koreksi exposure konservatif berdasarkan sampling luminance; tidak mengangkat bayangan ekstrem. */
+    private fun correctPhotoExposure(bmp: Bitmap) {
+        val w = bmp.width
+        val h = bmp.height
+        if (w < 2 || h < 2) return
+        var total = 0L
+        var samples = 0
+        val stepX = max(1, w / 48)
+        val stepY = max(1, h / 48)
+        var y = stepY / 2
+        while (y < h) {
+            var x = stepX / 2
+            while (x < w) {
+                val c = bmp.getPixel(x, y)
+                val lum = (((c shr 16) and 255) * 30 + ((c shr 8) and 255) * 59 + (c and 255) * 11) / 100
+                total += lum
+                samples++
+                x += stepX
+            }
+            y += stepY
+        }
+        if (samples == 0) return
+        val average = total.toFloat() / samples
+        val exposureGain = when {
+            average < 55f -> 1.05f
+            average < 85f -> 1.08f
+            average < 112f -> 1.04f
+            average > 205f -> 0.97f
+            else -> 1.0f
+        }
+        val contrast = 1.035f
+        val scale = contrast * exposureGain
+        val offset = 128f * (1f - contrast)
+        if (kotlin.math.abs(scale - 1f) < 0.005f) return
+        val copy = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return
+        try {
+            val matrix = ColorMatrix(floatArrayOf(
+                scale, 0f, 0f, 0f, offset,
+                0f, scale, 0f, 0f, offset,
+                0f, 0f, scale, 0f, offset,
+                0f, 0f, 0f, 1f, 0f
+            ))
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply { colorFilter = ColorMatrixColorFilter(matrix) }
+            Canvas(bmp).drawBitmap(copy, 0f, 0f, paint)
+        } finally {
+            copy.recycle()
         }
     }
 
@@ -1265,6 +1390,13 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
             2 -> ColorMatrix(floatArrayOf(1.08f, 0f, 0f, 0f, 6f, 0f, 1.02f, 0f, 0f, 0f, 0f, 0f, 0.92f, 0f, -4f, 0f, 0f, 0f, 1f, 0f))
             3 -> ColorMatrix().apply { setSaturation(1.35f) }
             4 -> ColorMatrix().apply { setSaturation(0f) }
+            6 -> ColorMatrix().apply {
+                // Daun/sawah: saturasi naik (hijau ikut naik), kontras +15%
+                setSaturation(1.2f)
+                val c = 1.15f
+                val t = 128f * (1f - c)
+                postConcat(ColorMatrix(floatArrayOf(c, 0f, 0f, 0f, t, 0f, c, 0f, 0f, t, 0f, 0f, c, 0f, t, 0f, 0f, 0f, 1f, 0f)))
+            }
             5 -> ColorMatrix(floatArrayOf(0.393f, 0.769f, 0.189f, 0f, 0f, 0.349f, 0.686f, 0.168f, 0f, 0f, 0.272f, 0.534f, 0.131f, 0f, 0f, 0f, 0f, 0f, 1f, 0f))
             else -> return
         }
@@ -1298,7 +1430,7 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         val w = bmp.width
         val h = bmp.height
         if (w < 3 || h < 3) return
-        val amt = 32                    // kekuatan, skala 256 (32 = sekitar 0,125)
+        val amt = if (daylight) 40 else 32  // kekuatan, skala 256 (40 = sekitar 0,16 saat daylight)
         val center = 256 + 4 * amt
         val bandRows = (1_000_000 / w).coerceIn(16, 512)
         var prev = IntArray(w)
