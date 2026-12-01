@@ -58,6 +58,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -216,6 +217,10 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
             }
         }
         buildModeStrip()
+        buildDynamicIsland()
+        attachPress(binding.btnShutter)
+        attachPress(binding.btnFlip)
+        attachPress(binding.imgGallery)
 
         binding.btnFlip.setOnClickListener {
             if (isRecording) { toast("Stop rekam dulu"); return@setOnClickListener }
@@ -559,7 +564,8 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         val rawRot = if (cameraFront) (sensorOrientation + displayDeg) % 360
                      else (sensorOrientation - displayDeg + 360) % 360
         // Uji di HP: rot 90 dan 270 sama-sama meleset 90 derajat ke arah berlawanan, jadi yang benar di tengah (0 untuk belakang)
-        val rot = (rawRot - 90 + 360) % 360
+        // Belakang sudah benar (rot 0). Depan terbalik 180 derajat dari uji, jadi ditambah 180
+        val rot = if (cameraFront) (rawRot + 90) % 360 else (rawRot - 90 + 360) % 360
         val bw = previewSize.width.toFloat()
         val bh = previewSize.height.toFloat()
         val sx = vw / bw   // cara TextureView meregangkan buffer ke layar
@@ -1019,6 +1025,7 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
                     mainHandler.postDelayed({ if (isRecording) finishRecording(keep = true) }, 1800)
                 } else {
                     toast("Merekam...")
+                    showIsland("● Merekam", big = true)
                 }
             } catch (e: Exception) {
                 finishRecording(keep = false)
@@ -1045,6 +1052,7 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         }
         createSession(null)
         if (ok) toast(if (recordLive) "Live Photo tersimpan" else "Video Tersimpan")
+        showIsland(if (ok) "✓ Tersimpan" else "Gagal menyimpan", big = false)
     }
 
     // Bitrate tertinggi yang didukung encoder H.264 di HP ini, dibatasi 100 Mbps
@@ -1217,6 +1225,14 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
     private fun buildModeStrip() {
         val strip = binding.modeSelector
         strip.removeAllViews()
+        // Liquid glass: kaca tipis, highlight di tepi atas
+        strip.background = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(0x55FFFFFF, 0x22FFFFFF)
+        ).apply {
+            cornerRadius = dp(24).toFloat()
+            setStroke(dp(1), 0x66FFFFFF)
+        }
         stripViews.clear()
         stripLabels.forEach { label ->
             val tv = TextView(this).apply {
@@ -1243,6 +1259,74 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         })
         strip.setOnTouchListener { _, e -> detector.onTouchEvent(e) }
         refreshModeStrip()
+    }
+
+    // ---------- Dynamic Island (status di atas layar) ----------
+
+    private var island: TextView? = null
+    private val islandHide = Runnable { hideIsland() }
+
+    private fun buildDynamicIsland() {
+        val container = binding.modeSelector.parent as ConstraintLayout
+        val tv = TextView(this).apply {
+            setTextColor(0xFFFFFFFF.toInt())
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(30).toFloat()
+                setColor(0xFF000000.toInt())
+            }
+            alpha = 0f
+            visibility = View.GONE
+            id = View.generateViewId()
+        }
+        val lp = ConstraintLayout.LayoutParams(
+            ConstraintLayout.LayoutParams.WRAP_CONTENT, ConstraintLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topToTop = ConstraintLayout.LayoutParams.PARENT_ID
+            startToStart = ConstraintLayout.LayoutParams.PARENT_ID
+            endToEnd = ConstraintLayout.LayoutParams.PARENT_ID
+            topMargin = dp(8)
+        }
+        container.addView(tv, lp)
+        island = tv
+    }
+
+    private fun showIsland(text: String, big: Boolean) {
+        val tv = island ?: return
+        mainHandler.removeCallbacks(islandHide)
+        tv.text = text
+        tv.visibility = View.VISIBLE
+        tv.animate().cancel()
+        tv.scaleX = if (big) 0.85f else 0.7f
+        tv.scaleY = tv.scaleX
+        tv.animate().alpha(1f).scaleX(1f).scaleY(1f)
+            .setDuration(320).setInterpolator(OvershootInterpolator(1.4f)).start()
+        // Rekaman tetap tampil sampai berhenti, notifikasi lain hilang sendiri
+        if (!big) mainHandler.postDelayed(islandHide, 2200)
+    }
+
+    private fun hideIsland() {
+        val tv = island ?: return
+        tv.animate().cancel()
+        tv.animate().alpha(0f).scaleX(0.8f).scaleY(0.8f).setDuration(220)
+            .withEndAction { tv.visibility = View.GONE }.start()
+    }
+
+    // Efek tekan: tombol mengecil sedikit saat ditekan, kembali saat dilepas.
+    // Tidak mengganggu klik, karena listener mengembalikan false.
+    private fun attachPress(v: View) {
+        v.setOnTouchListener { view, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> view.animate().scaleX(0.92f).scaleY(0.92f).setDuration(90).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(180)
+                        .setInterpolator(OvershootInterpolator(2f)).start()
+            }
+            false
+        }
     }
 
     private fun refreshModeStrip() {
