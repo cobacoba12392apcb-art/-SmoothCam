@@ -137,6 +137,7 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
     private var torchOn = false
     private var targetFps = 30
     private var recFps = 30
+    private var transformToasted = false
     private val stripViews = mutableListOf<TextView>()
 
     private companion object {
@@ -555,8 +556,10 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         if (vw == 0f || vh == 0f) return
         val displayDeg = windowManager.defaultDisplay.rotation * 90
         // Rumus resmi Camera2: belakang = sensor - rotasi layar, depan = sensor + rotasi layar
-        val rot = if (cameraFront) (sensorOrientation + displayDeg) % 360
-                  else (sensorOrientation - displayDeg + 360) % 360
+        val rawRot = if (cameraFront) (sensorOrientation + displayDeg) % 360
+                     else (sensorOrientation - displayDeg + 360) % 360
+        // Hasil uji di HP: preview kebalik 90 derajat searah jarum jam, jadi arah putar dibalik
+        val rot = (360 - rawRot) % 360
         val bw = previewSize.width.toFloat()
         val bh = previewSize.height.toFloat()
         val sx = vw / bw   // cara TextureView meregangkan buffer ke layar
@@ -574,6 +577,10 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         m.postScale(s, s)
         m.postTranslate(cx, cy)
         view.setTransform(m)
+        if (!transformToasted) {
+            transformToasted = true
+            toast("DEBUG rot=$rot sensor=$sensorOrientation layar=$displayDeg view=${vw.toInt()}x${vh.toInt()} buf=${previewSize.width}x${previewSize.height} depan=$cameraFront")
+        }
     }
 
     private fun updatePreviewMirror() {
