@@ -26,6 +26,12 @@ import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.media.ImageReader
 import android.media.MediaCodecList
 import android.media.MediaRecorder
@@ -90,6 +96,31 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
     private var captureSession: CameraCaptureSession? = null
     private var requestBuilder: CaptureRequest.Builder? = null
     private var characteristics: CameraCharacteristics? = null
+
+    // Mode DAYLIGHT HD: aktif otomatis kalau cahaya terang (lux tinggi), mati kalau redup
+    private var lux = 0f
+    private var daylight = false
+    private var lastIso = 100
+    private var lastExposureNs = 1_000_000L
+    private val sensorManager by lazy { getSystemService(SENSOR_SERVICE) as SensorManager }
+    private val lightListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            lux = event.values[0]
+            val nowDay = if (daylight) lux >= 2500f else lux >= 5000f
+            if (nowDay != daylight) {
+                daylight = nowDay
+                mainHandler.post { updateRepeating() }
+            }
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+    // Catat ISO dan shutter yang dipilih AE, dipakai untuk membatasi ISO saat memotret di tempat redup
+    private val repeatCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
+            result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExposureNs = it }
+        }
+    }
     private var previewSurface: Surface? = null
     private var imageReader: ImageReader? = null
     private var sensorOrientation = 90
@@ -195,10 +226,14 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
     override fun onResume() {
         super.onResume()
         startCameraThread()
+        sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT)?.let {
+            sensorManager.registerListener(lightListener, it, SensorManager.SENSOR_DELAY_NORMAL)
+        }
         if (binding.viewFinder.isAvailable) openCamera()
     }
 
     override fun onPause() {
+        sensorManager.unregisterListener(lightListener)
         if (isRecording) finishRecording(keep = true)
         closeCamera()
         stopCameraThread()
@@ -387,7 +422,7 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
                     captureSession = session
                     try {
                         applySettings(builder, ch)
-                        session.setRepeatingRequest(builder.build(), null, handler)
+                        session.setRepeatingRequest(builder.build(), repeatCallback, handler)
                     } catch (e: Exception) {
                         toast("Gagal memulai preview")
                         return
@@ -417,7 +452,7 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
         val ch = characteristics ?: return
         applySettings(builder, ch)
         try {
-            session.setRepeatingRequest(builder.build(), null, cameraHandler)
+            session.setRepeatingRequest(builder.build(), repeatCallback, cameraHandler)
         } catch (e: Exception) {
         }
     }
@@ -427,11 +462,21 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
     // Dipaksa hanya kalau HP mendukung nilainya, supaya kamera tidak gagal jalan.
     private fun applySettings(b: CaptureRequest.Builder, ch: CameraCharacteristics) {
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-        b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+        if (daylight) {
+            // DAYLIGHT HD: ISO 125 dan shutter 1/1500 dikunci
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_SENSITIVITY,
+                ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.clamp(125) ?: 125)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME,
+                ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.clamp(666_666L) ?: 666_666L)
+        } else {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+        }
         setIfSupported(b, ch, CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES,
             CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         setIfSupported(b, ch, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
-            CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+            CaptureRequest.NOISE_REDUCTION_MODE,
+            if (daylight) CameraMetadata.NOISE_REDUCTION_MODE_OFF else CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
         setIfSupported(b, ch, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES,
             CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
         setIfSupported(b, ch, CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
@@ -656,9 +701,15 @@ class MainActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
             val req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(reader.surface)
                 applySettings(this, ch)
+                if (!daylight && lastIso > 800) {
+                    val maxExp = ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.upper ?: lastExposureNs
+                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_SENSITIVITY, 800)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, (lastExposureNs * lastIso / 800L).coerceAtMost(maxExp))
+                }
                 set(CaptureRequest.JPEG_QUALITY, 100.toByte())
                 set(CaptureRequest.JPEG_ORIENTATION, 0)
-            }
+            }.build()
             session.capture(req, object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) {
                     mainHandler.post { photoBusy = false }
