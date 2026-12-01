@@ -393,8 +393,8 @@ class MainActivity : AppCompatActivity() {
             )
         }
         if (supports(camInfo, CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES,
-                CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
-            vcExt.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
+            vcExt.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
         }
         return vcBuilder.build()
     }
@@ -482,7 +482,7 @@ class MainActivity : AppCompatActivity() {
         when {
             isRecordingVideo -> if (activeRecording != null) stopRecording() else startVideo()
             isLivePhoto -> takeLivePhoto()
-            else -> takePhoto()
+            else -> takePhoto(hdr = false)
         }
     }
 
@@ -791,7 +791,48 @@ class MainActivity : AppCompatActivity() {
     // Diproses per pita baris supaya tidak butuh memori sebesar 3 foto penuh.
     // Kalau resolusi sensor terlalu besar untuk heap aplikasi, hasil gabungan diturunkan 2x per sisi.
     @Suppress("DEPRECATION")
-    private fun fuseAndSharpen(files: List<File>, out: File, flipH: Boolean) {
+    // Bandingkan frame pertama dan terakhir dalam resolusi kecil. Kecerahan dinormalisasi karena exposure memang beda.
+    private fun isMotionBetweenFrames(files: List<File>): Boolean {
+        val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
+        val first = BitmapFactory.decodeFile(files.first().absolutePath, opts) ?: return false
+        val last = BitmapFactory.decodeFile(files.last().absolutePath, opts)
+        if (last == null) {
+            first.recycle()
+            return false
+        }
+        try {
+            if (first.width != last.width || first.height != last.height) return true
+            val w = first.width
+            val h = first.height
+            val a = IntArray(w * h)
+            val b = IntArray(w * h)
+            first.getPixels(a, 0, w, 0, 0, w, h)
+            last.getPixels(b, 0, w, 0, 0, w, h)
+            val la = FloatArray(a.size) { lumOf(a[it]) }
+            val lb = FloatArray(b.size) { lumOf(b[it]) }
+            val meanA = la.average().toFloat().coerceAtLeast(1f)
+            val meanB = lb.average().toFloat().coerceAtLeast(1f)
+            var sum = 0f
+            for (i in la.indices) sum += abs(la[i] / meanA - lb[i] / meanB)
+            val relDiff = sum / la.size
+            return relDiff > 0.35f
+        } finally {
+            first.recycle()
+            last.recycle()
+        }
+    }
+
+    private fun lumOf(c: Int): Float {
+        val r = (c shr 16) and 0xFF
+        val g = (c shr 8) and 0xFF
+        val b = c and 0xFF
+        return 0.299f * r + 0.587f * g + 0.114f * b
+    }
+
+    private fun fuseAndSharpen(allFiles: List<File>, out: File, flipH: Boolean) {
+        // Kalau objek bergerak di antara jepretan, penggabungan bikin ganda. Pakai frame tengah saja.
+        // Penggabungan frame dimatikan: pakai satu frame saja
+        val files = listOf(allFiles[allFiles.size / 2])
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(files[0].absolutePath, bounds)
         val srcW = bounds.outWidth
