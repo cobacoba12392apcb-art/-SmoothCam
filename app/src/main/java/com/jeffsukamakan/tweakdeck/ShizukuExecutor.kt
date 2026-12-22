@@ -10,7 +10,14 @@ object ShizukuExecutor {
     fun exec(cmd: String): String {
         val out = StringBuilder()
         try {
-            val p = Shizuku.newProcess(arrayOf("sh", "-c", cmd), null, null)
+            val m = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            )
+            m.isAccessible = true
+            val p = m.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
             p.inputStream.bufferedReader().use { r -> out.append(r.readText()) }
             p.waitFor()
         } catch (e: Throwable) {
