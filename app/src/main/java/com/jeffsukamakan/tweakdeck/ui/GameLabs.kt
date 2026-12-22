@@ -642,7 +642,6 @@ private fun Title(text: String, size: Int) {
     Text(
         text,
         style = TextStyle(
-            brush = if (fx(Y2K)) SilverBrush else null,
             color = Color.White,
             fontSize = size.sp,
             fontWeight = FontWeight.Bold,
